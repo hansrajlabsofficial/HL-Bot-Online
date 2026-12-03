@@ -11,7 +11,7 @@ from typing import Callable, Dict, List, Optional
 from hl_bot_online import APP_NAME, APP_VERSION, GITHUB_URL
 from hl_bot_online.config import AppSettings
 from hl_bot_online.startup import create_shortcut, get_shortcut_paths, is_startup_enabled, set_startup_enabled
-from hl_bot_online.ui.theme import COLORS, FONTS, make_button
+from hl_bot_online.ui.theme import BACKGROUND_PRESETS, COLORS, FONTS, make_button
 from hl_bot_online.updater import (
     UpdateCheckResult,
     download_release_asset,
@@ -213,6 +213,154 @@ class ImportBotDialog(tk.Toplevel):
         messagebox.showwarning(APP_NAME, "Please select a bot folder or local files first.", parent=self)
 
 
+class BackgroundSelectorDialog(tk.Toplevel):
+    """Select background preset, custom wallpaper image, and UI animation preferences."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        current_theme: str,
+        custom_image_path: str,
+        animations_enabled: bool,
+        on_apply: Callable[[str, str, bool], None],
+    ) -> None:
+        super().__init__(parent)
+        self.title(f"Select Background — {APP_NAME}")
+        self.configure(bg=COLORS["bg_root"])
+        self.geometry("520x460")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self.selected_theme = tk.StringVar(
+            value=current_theme if current_theme in BACKGROUND_PRESETS else "obsidian"
+        )
+        self.custom_path_var = tk.StringVar(value=custom_image_path)
+        self.animations_var = tk.BooleanVar(value=animations_enabled)
+        self.on_apply = on_apply
+
+        self._build_ui()
+        self.update_idletasks()
+        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(px, 20)}+{max(py, 20)}")
+
+    def _build_ui(self) -> None:
+        frame = tk.Frame(self, bg=COLORS["bg_root"], padx=20, pady=18)
+        frame.pack(fill="both", expand=True)
+
+        tk.Label(
+            frame,
+            text="Select Background & Theme",
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_primary"],
+            font=FONTS["title"],
+        ).pack(anchor="w")
+        tk.Label(
+            frame,
+            text="Choose an Obsidian/Dark theme preset or pick a custom background image.",
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_secondary"],
+            font=FONTS["small"],
+        ).pack(anchor="w", pady=(2, 12))
+
+        presets_card = tk.Frame(frame, bg=COLORS["bg_card"], padx=14, pady=12)
+        presets_card.pack(fill="x")
+
+        for key, palette in BACKGROUND_PRESETS.items():
+            row = tk.Frame(presets_card, bg=COLORS["bg_card"])
+            row.pack(fill="x", pady=4)
+
+            rb = tk.Radiobutton(
+                row,
+                text=palette["label"],
+                value=key,
+                variable=self.selected_theme,
+                bg=COLORS["bg_card"],
+                fg=COLORS["text_primary"],
+                selectcolor=COLORS["bg_input"],
+                activebackground=COLORS["bg_card"],
+                activeforeground=COLORS["text_primary"],
+                font=FONTS["body_bold"],
+                anchor="w",
+            )
+            rb.pack(side="left")
+
+            swatch_box = tk.Frame(row, bg=COLORS["bg_card"])
+            swatch_box.pack(side="right")
+            for color_key in ("bg_root", "bg_card", "bg_pill_active", "accent"):
+                tk.Label(
+                    swatch_box,
+                    text="  ",
+                    bg=palette[color_key],
+                    relief="solid",
+                    bd=1,
+                ).pack(side="left", padx=2)
+
+        custom_card = tk.Frame(frame, bg=COLORS["bg_card"], padx=14, pady=12)
+        custom_card.pack(fill="x", pady=(12, 0))
+        tk.Label(
+            custom_card,
+            text="Custom Background Image (optional)",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_primary"],
+            font=FONTS["body_bold"],
+        ).pack(anchor="w")
+
+        path_display = tk.Label(
+            custom_card,
+            textvariable=self.custom_path_var,
+            bg=COLORS["bg_input"],
+            fg=COLORS["text_secondary"],
+            font=FONTS["small"],
+            anchor="w",
+            padx=8,
+            pady=6,
+        )
+        path_display.pack(fill="x", pady=(6, 8))
+
+        img_btns = tk.Frame(custom_card, bg=COLORS["bg_card"])
+        img_btns.pack(fill="x")
+        make_button(img_btns, "Choose Image...", self._pick_image, kind="secondary").pack(side="left", padx=(0, 8))
+        make_button(img_btns, "Clear Image", lambda: self.custom_path_var.set(""), kind="secondary").pack(side="left")
+
+        tk.Checkbutton(
+            frame,
+            text="Enable smooth UI & background particle animations",
+            variable=self.animations_var,
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_primary"],
+            selectcolor=COLORS["bg_input"],
+            activebackground=COLORS["bg_root"],
+            activeforeground=COLORS["text_primary"],
+            font=FONTS["body"],
+        ).pack(anchor="w", pady=(14, 0))
+
+        bottom = tk.Frame(frame, bg=COLORS["bg_root"])
+        bottom.pack(fill="x", side="bottom", pady=(12, 0))
+        make_button(bottom, "Cancel", self.destroy, kind="secondary").pack(side="right", padx=(8, 0))
+        make_button(bottom, "Apply Background", self._apply, kind="primary").pack(side="right")
+
+    def _pick_image(self) -> None:
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            title="Select Background Image",
+            filetypes=[
+                ("Images", "*.png *.jpg *.jpeg *.webp *.bmp"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if chosen:
+            self.custom_path_var.set(chosen)
+
+    def _apply(self) -> None:
+        theme = self.selected_theme.get()
+        custom_img = self.custom_path_var.get().strip()
+        anims = self.animations_var.get()
+        self.destroy()
+        self.on_apply(theme, custom_img, anims)
+
+
 class AppSettingsDialog(tk.Toplevel):
     """Global application settings: startup, system tray, updates, and shortcuts."""
 
@@ -226,7 +374,7 @@ class AppSettingsDialog(tk.Toplevel):
         super().__init__(parent)
         self.title(f"Settings — {APP_NAME}")
         self.configure(bg=COLORS["bg_root"])
-        self.geometry("480x410")
+        self.geometry("480x430")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -240,6 +388,7 @@ class AppSettingsDialog(tk.Toplevel):
         self.start_min_var = tk.BooleanVar(value=settings.start_minimized)
         self.updates_var = tk.BooleanVar(value=settings.check_updates_on_startup)
         self.autostart_bots_var = tk.BooleanVar(value=settings.auto_start_bots)
+        self.animations_var = tk.BooleanVar(value=settings.enable_animations)
 
         self._build_ui()
         self.update_idletasks()
@@ -263,6 +412,7 @@ class AppSettingsDialog(tk.Toplevel):
             (self.start_min_var, "Always start minimized to System Tray"),
             (self.updates_var, "Automatically check GitHub Releases for updates on launch"),
             (self.autostart_bots_var, "Auto-start bots marked with 'Auto-start' on launch"),
+            (self.animations_var, "Enable smooth UI & background animations"),
         ]
         for var, label in checks:
             cb = tk.Checkbutton(
@@ -311,6 +461,7 @@ class AppSettingsDialog(tk.Toplevel):
         self.settings.start_minimized = self.start_min_var.get()
         self.settings.check_updates_on_startup = self.updates_var.get()
         self.settings.auto_start_bots = self.autostart_bots_var.get()
+        self.settings.enable_animations = self.animations_var.get()
         self.on_save(self.settings)
         self.destroy()
 

@@ -68,6 +68,9 @@ class AppSettings:
     active_bot_id: Optional[str] = None
     last_update_check: Optional[str] = None
     skipped_version: Optional[str] = None
+    background_theme: str = "obsidian"
+    custom_background_path: str = ""
+    enable_animations: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

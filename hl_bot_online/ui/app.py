@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import random
 import shutil
 import threading
 import time
@@ -27,14 +28,25 @@ from hl_bot_online.settings_detector import (
     detect_bot_settings,
     detect_entrypoints,
 )
+from hl_bot_online.shell_runner import BotShellRunner
 from hl_bot_online.tray import TrayIconController, ensure_app_icon_file, ensure_app_png_file
 from hl_bot_online.ui.dialogs import (
     AppSettingsDialog,
+    BackgroundSelectorDialog,
     ImportBotDialog,
     UninstallDialog,
     UpdateDialog,
 )
-from hl_bot_online.ui.theme import COLORS, FONTS, apply_dark_theme, make_button
+from hl_bot_online.ui.theme import (
+    COLORS,
+    FONTS,
+    PillTabBar,
+    RoundedCommandBar,
+    apply_dark_theme,
+    interpolate_hex,
+    make_button,
+    set_theme,
+)
 from hl_bot_online.uninstaller import perform_uninstall
 from hl_bot_online.updater import UpdateCheckResult, check_for_updates
 
@@ -111,13 +123,21 @@ class HLBotOnlineApp:
     def __init__(self, start_minimized: bool = False) -> None:
         self.store = ConfigStore()
         self.settings: AppSettings = self.store.load_settings()
+        set_theme(self.settings.background_theme, self.settings.enable_animations)
         self.bots: List[BotProfile] = self.store.load_bots()
         self.active_bot_id: Optional[str] = self._resolve_initial_bot_id()
 
         self.logs_by_bot: Dict[str, List[str]] = {}
+        self.shell_logs_by_bot: Dict[str, List[str]] = {}
         self.busy_bots: set[str] = set()
         self.env_rows: List[EnvRowWidget] = []
         self.latest_update: Optional[UpdateCheckResult] = None
+        self.active_tab: str = "console"
+        self._tab_frames: Dict[str, tk.Frame] = {}
+        self._running_dots: List[tk.Label] = []
+        self._pulse_step: int = 0
+        self._bg_particles: List[List[float]] = []
+        self._bg_photo = None
         self._tray_notified = False
         self._exiting = False
 
@@ -142,6 +162,10 @@ class HLBotOnlineApp:
             on_log=self._on_bot_log_threadsafe,
             on_state_change=self._on_bot_state_threadsafe,
         )
+        self.shell_runner = BotShellRunner(
+            on_output=self._on_shell_output_threadsafe,
+            on_done=self._on_shell_done_threadsafe,
+        )
 
         self.tray = TrayIconController(
             on_open=lambda: self.root.after(0, self.show_window),
@@ -160,8 +184,9 @@ class HLBotOnlineApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
         self.tray.start()
 
-        # Periodic status/uptime refresh
+        # Periodic status/uptime refresh & smooth UI animations
         self.root.after(2000, self._tick_status)
+        self.root.after(70, self._tick_animations)
 
         # Auto-start flagged bots
         if self.settings.auto_start_bots:
@@ -192,11 +217,11 @@ class HLBotOnlineApp:
 
     # ------------------------------------------------------------------ Layout
     def _build_layout(self) -> None:
-        shell = tk.Frame(self.root, bg=COLORS["bg_root"])
-        shell.pack(fill="both", expand=True)
+        self.shell_frame = tk.Frame(self.root, bg=COLORS["bg_root"])
+        self.shell_frame.pack(fill="both", expand=True)
 
         # Left Sidebar
-        self.sidebar = tk.Frame(shell, bg=COLORS["bg_sidebar"], width=250)
+        self.sidebar = tk.Frame(self.shell_frame, bg=COLORS["bg_sidebar"], width=250)
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
 
@@ -227,14 +252,20 @@ class HLBotOnlineApp:
 
         sidebar_footer = tk.Frame(self.sidebar, bg=COLORS["bg_sidebar"], padx=12, pady=12)
         sidebar_footer.pack(fill="x", side="bottom")
+        make_button(sidebar_footer, "Select Background", self.open_background_dialog, kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "App Settings", self.open_settings_dialog, kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "Check Updates", lambda: self.check_updates(silent=False), kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "Minimize to Tray", self.hide_to_tray, kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "Uninstall App", self.open_uninstall_dialog, kind="danger").pack(fill="x", pady=(6, 0))
 
-        # Main Area
-        self.main_area = tk.Frame(shell, bg=COLORS["bg_root"], padx=20, pady=16)
+        # Main Area with underlying Animated / Custom Background Canvas
+        self.main_area = tk.Frame(self.shell_frame, bg=COLORS["bg_root"], padx=20, pady=16)
         self.main_area.pack(side="left", fill="both", expand=True)
+
+        self.bg_canvas = tk.Canvas(self.main_area, bg=COLORS["bg_root"], highlightthickness=0, bd=0)
+        self.bg_canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        tk.Misc.lower(self.bg_canvas)
+        self.bg_canvas.bind("<Configure>", lambda _e: self._render_background_canvas())
 
         # Update notification banner (hidden until update found)
         self.update_banner = tk.Frame(self.main_area, bg=COLORS["accent"], padx=12, pady=8)
@@ -270,6 +301,7 @@ class HLBotOnlineApp:
         tk.Label(parent, image=self._logo_photo, bg=COLORS["bg_sidebar"]).pack(side="left", padx=(0, 10))
 
     def _refresh_sidebar(self) -> None:
+        self._running_dots.clear()
         for child in self.bot_list_frame.winfo_children():
             child.destroy()
 
@@ -304,6 +336,8 @@ class HLBotOnlineApp:
 
             dot = tk.Label(row, text="●", bg=row_bg, fg=dot_color, font=FONTS["small_bold"])
             dot.pack(side="left", padx=(0, 8))
+            if status.state == "running":
+                self._running_dots.append(dot)
 
             name_lbl = tk.Label(
                 row,
@@ -335,9 +369,11 @@ class HLBotOnlineApp:
 
         bot = self._get_active_bot()
         if bot is None:
+            self.content_holder.pack_configure(fill="x", expand=False)
             self._render_welcome_import_view()
             return
 
+        self.content_holder.pack_configure(fill="both", expand=True)
         self._render_bot_dashboard(bot)
 
     # -------------------------------------------------------- Welcome / Quick Import
@@ -455,17 +491,34 @@ class HLBotOnlineApp:
             make_button(controls, "Pull Update", lambda: self._pull_github_bot(bot.id), kind="secondary").pack(side="left", padx=3)
         make_button(controls, "Delete", lambda: self._delete_bot(bot.id), kind="danger").pack(side="left", padx=(6, 0))
 
-        # Tabs: Console | Configuration | Project & Dependencies
-        notebook = ttk.Notebook(self.content_holder)
-        notebook.pack(fill="both", expand=True)
+        # Pill Tabs: Console | Shell | Configuration | Dependencies & Info
+        self.pill_tabs = PillTabBar(
+            self.content_holder,
+            tabs=[
+                ("console", "Console & Logs"),
+                ("shell", "Shell"),
+                ("config", "Configuration (.env)"),
+                ("info", "Dependencies & Info"),
+            ],
+            initial_tab=self.active_tab,
+            on_select=self._switch_bot_tab,
+        )
+        self.pill_tabs.pack(fill="x", pady=(0, 10))
 
-        console_tab = tk.Frame(notebook, bg=COLORS["bg_card"], padx=12, pady=12)
-        config_tab = tk.Frame(notebook, bg=COLORS["bg_card"], padx=14, pady=14)
-        info_tab = tk.Frame(notebook, bg=COLORS["bg_card"], padx=14, pady=14)
+        tab_stack = tk.Frame(self.content_holder, bg=COLORS["bg_card"])
+        tab_stack.pack(fill="both", expand=True)
 
-        notebook.add(console_tab, text="  Console & Logs  ")
-        notebook.add(config_tab, text="  Configuration (.env)  ")
-        notebook.add(info_tab, text="  Dependencies & Info  ")
+        console_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=12, pady=12)
+        shell_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=12, pady=12)
+        config_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=14, pady=14)
+        info_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=14, pady=14)
+
+        self._tab_frames = {
+            "console": console_tab,
+            "shell": shell_tab,
+            "config": config_tab,
+            "info": info_tab,
+        }
 
         # --- Console Tab ---
         console_toolbar = tk.Frame(console_tab, bg=COLORS["bg_card"])
@@ -499,13 +552,80 @@ class HLBotOnlineApp:
 
         self._populate_console(bot.id)
 
+        # --- Interactive Shell Tab ---
+        self._build_shell_tab(shell_tab, bot)
+
         # --- Configuration Tab ---
         self._build_config_tab(config_tab, bot)
 
         # --- Dependencies & Info Tab ---
         self._build_info_tab(info_tab, bot)
 
+        self._switch_bot_tab(self.active_tab)
         self._update_control_buttons(bot.id)
+
+    def _switch_bot_tab(self, tab_id: str) -> None:
+        if tab_id not in self._tab_frames:
+            tab_id = "console"
+        self.active_tab = tab_id
+        for key, frame in self._tab_frames.items():
+            if key == tab_id:
+                frame.pack(fill="both", expand=True)
+            else:
+                frame.pack_forget()
+
+    def _build_shell_tab(self, parent: tk.Frame, bot: BotProfile) -> None:
+        toolbar = tk.Frame(parent, bg=COLORS["bg_card"])
+        toolbar.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            toolbar,
+            text=f"Bot Shell · {Path(bot.workspace_dir).name}",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_primary"],
+            font=FONTS["subtitle"],
+        ).pack(side="left")
+
+        make_button(toolbar, "Clear", lambda: self._clear_shell_logs(bot.id), kind="secondary").pack(side="right", padx=(6, 0))
+        make_button(toolbar, "Stop", lambda: self.shell_runner.stop_command(bot.id), kind="danger").pack(side="right", padx=(6, 0))
+        for quick_cmd in ("pip list", "python --version", "git status"):
+            make_button(
+                toolbar,
+                quick_cmd,
+                lambda c=quick_cmd: self._run_shell_command(bot.id, c),
+                kind="secondary",
+            ).pack(side="right", padx=3)
+
+        out_wrap = tk.Frame(parent, bg=COLORS["bg_console"])
+        out_wrap.pack(fill="both", expand=True, pady=(0, 10))
+
+        self.shell_text = tk.Text(
+            out_wrap,
+            bg=COLORS["bg_console"],
+            fg=COLORS["text_primary"],
+            font=FONTS["mono"],
+            relief="flat",
+            wrap="word",
+            padx=10,
+            pady=8,
+            state="disabled",
+        )
+        scroll = ttk.Scrollbar(out_wrap, orient="vertical", command=self.shell_text.yview)
+        self.shell_text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.shell_text.pack(side="left", fill="both", expand=True)
+
+        self.shell_text.tag_configure("prompt", foreground=COLORS["info"])
+        self.shell_text.tag_configure("error", foreground="#FF6B6B")
+        self.shell_text.tag_configure("normal", foreground=COLORS["text_primary"])
+
+        self._populate_shell_console(bot.id)
+
+        cmd_bar = RoundedCommandBar(
+            parent,
+            placeholder="Type a command: ll, pip list, npm install, node -v",
+            on_submit=lambda cmd: self._run_shell_command(bot.id, cmd),
+        )
+        cmd_bar.pack(fill="x")
 
     def _build_config_tab(self, parent: tk.Frame, bot: BotProfile) -> None:
         top_grid = tk.Frame(parent, bg=COLORS["bg_card"])
@@ -965,6 +1085,149 @@ class HLBotOnlineApp:
             self._refresh_status_label(self.active_bot_id)
         self.root.after(2000, self._tick_status)
 
+    # -------------------------------------------------------- Shell Runner & Animations
+    def _run_shell_command(self, bot_id: str, command: str) -> None:
+        if command.strip().lower() in ("clear", "cls"):
+            self._clear_shell_logs(bot_id)
+            return
+        bot = self.store.get_bot(bot_id)
+        if bot:
+            self.shell_runner.run_command(bot, command)
+
+    def _on_shell_output_threadsafe(self, bot_id: str, line: str) -> None:
+        self.root.after(0, lambda: self._append_shell_line(bot_id, line))
+
+    def _on_shell_done_threadsafe(self, bot_id: str, rc: int) -> None:
+        if rc != 0:
+            self.root.after(0, lambda: self._append_shell_line(bot_id, f"[Shell] Exited with code {rc}"))
+
+    def _append_shell_line(self, bot_id: str, line: str) -> None:
+        buf = self.shell_logs_by_bot.setdefault(bot_id, [])
+        buf.append(line)
+        if len(buf) > 1500:
+            del buf[: len(buf) - 1500]
+        if self.active_bot_id == bot_id and hasattr(self, "shell_text") and self.shell_text.winfo_exists():
+            self._insert_shell_line(line)
+
+    def _insert_shell_line(self, line: str) -> None:
+        tag = "normal"
+        lower = line.lower()
+        if line.startswith("$ ") or line.startswith("[Shell]"):
+            tag = "prompt"
+        elif "error" in lower or "not recognized" in lower or "failed" in lower:
+            tag = "error"
+        self.shell_text.configure(state="normal")
+        self.shell_text.insert("end", line + "\n", tag)
+        self.shell_text.see("end")
+        self.shell_text.configure(state="disabled")
+
+    def _populate_shell_console(self, bot_id: str) -> None:
+        if not hasattr(self, "shell_text") or not self.shell_text.winfo_exists():
+            return
+        self.shell_text.configure(state="normal")
+        self.shell_text.delete("1.0", "end")
+        self.shell_text.configure(state="disabled")
+        for line in self.shell_logs_by_bot.get(bot_id, []):
+            self._insert_shell_line(line)
+
+    def _clear_shell_logs(self, bot_id: str) -> None:
+        self.shell_logs_by_bot[bot_id] = []
+        self._populate_shell_console(bot_id)
+
+    def _render_background_canvas(self) -> None:
+        if not hasattr(self, "bg_canvas") or not self.bg_canvas.winfo_exists():
+            return
+        c = self.bg_canvas
+        w = max(c.winfo_width(), 200)
+        h = max(c.winfo_height(), 200)
+        c.configure(bg=COLORS["bg_root"])
+        c.delete("all")
+        self._bg_photo = None
+
+        img_path = (self.settings.custom_background_path or "").strip()
+        if img_path and Path(img_path).exists():
+            try:
+                from PIL import Image, ImageEnhance, ImageTk
+
+                img = Image.open(img_path).convert("RGB")
+                img = img.resize((w, h), Image.Resampling.LANCZOS)
+                img = ImageEnhance.Brightness(img).enhance(0.45)
+                self._bg_photo = ImageTk.PhotoImage(img)
+                c.create_image(0, 0, image=self._bg_photo, anchor="nw")
+                return
+            except Exception:  # noqa: BLE001
+                pass
+
+        if not self._bg_particles:
+            rng = random.Random(42)
+            self._bg_particles = [
+                [
+                    rng.uniform(0, w),
+                    rng.uniform(0, h),
+                    rng.uniform(-0.35, 0.35),
+                    rng.uniform(-0.35, 0.35),
+                    rng.uniform(1.5, 3.2),
+                ]
+                for _ in range(26)
+            ]
+        for px, py, _vx, _vy, r in self._bg_particles:
+            c.create_oval(px - r, py - r, px + r, py + r, fill=COLORS["particle"], outline="")
+
+    def _tick_animations(self) -> None:
+        if self._exiting:
+            return
+        if self.settings.enable_animations:
+            self._pulse_step = (self._pulse_step + 1) % 24
+            wave = abs(self._pulse_step - 12) / 12.0
+            pulse_color = interpolate_hex(COLORS["success"], COLORS["success_text"], wave)
+            for dot in list(self._running_dots):
+                if dot.winfo_exists():
+                    dot.configure(fg=pulse_color)
+
+            if (
+                hasattr(self, "bg_canvas")
+                and self.bg_canvas.winfo_exists()
+                and not (self.settings.custom_background_path and Path(self.settings.custom_background_path).exists())
+                and self._bg_particles
+            ):
+                w = max(self.bg_canvas.winfo_width(), 200)
+                h = max(self.bg_canvas.winfo_height(), 200)
+                self.bg_canvas.delete("all")
+                for p in self._bg_particles:
+                    p[0] = (p[0] + p[2]) % w
+                    p[1] = (p[1] + p[3]) % h
+                    r = p[4]
+                    self.bg_canvas.create_oval(
+                        p[0] - r, p[1] - r, p[0] + r, p[1] + r, fill=COLORS["particle"], outline=""
+                    )
+        self.root.after(70, self._tick_animations)
+
+    def open_background_dialog(self) -> None:
+        BackgroundSelectorDialog(
+            self.root,
+            current_theme=self.settings.background_theme,
+            custom_image_path=self.settings.custom_background_path,
+            animations_enabled=self.settings.enable_animations,
+            on_apply=self._apply_background_settings,
+        )
+
+    def _apply_background_settings(self, theme_name: str, custom_image: str, animations_enabled: bool) -> None:
+        resolved = set_theme(theme_name, animations_enabled)
+        self.settings.background_theme = resolved
+        self.settings.custom_background_path = custom_image
+        self.settings.enable_animations = animations_enabled
+        self.store.save_settings(self.settings)
+        self._rebuild_theme_layout()
+
+    def _rebuild_theme_layout(self) -> None:
+        apply_dark_theme(self.root)
+        if hasattr(self, "shell_frame") and self.shell_frame.winfo_exists():
+            self.shell_frame.destroy()
+        self._bg_particles.clear()
+        self._build_layout()
+        self._refresh_sidebar()
+        self._render_main_view()
+
     # -------------------------------------------------------- Settings / Updates / Uninstall
     def open_settings_dialog(self) -> None:
         AppSettingsDialog(
@@ -976,7 +1239,9 @@ class HLBotOnlineApp:
 
     def _on_settings_saved(self, new_settings: AppSettings) -> None:
         self.settings = new_settings
+        set_theme(new_settings.background_theme, new_settings.enable_animations)
         self.store.save_settings(new_settings)
+        self._render_background_canvas()
 
     def check_updates(self, silent: bool = False) -> None:
         def _worker():
@@ -1007,6 +1272,7 @@ class HLBotOnlineApp:
 
     def _execute_uninstall(self, remove_app_files: bool) -> None:
         self._exiting = True
+        self.shell_runner.stop_all()
         self.tray.stop()
         report = perform_uninstall(
             process_manager=self.process_manager,
@@ -1048,6 +1314,7 @@ class HLBotOnlineApp:
 
     def exit_application(self) -> None:
         self._exiting = True
+        self.shell_runner.stop_all()
         self.process_manager.stop_all()
         self.tray.stop()
         self.root.destroy()
