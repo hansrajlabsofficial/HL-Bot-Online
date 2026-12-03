@@ -81,10 +81,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{APP_NAME} uninstalled completely.")
         return 0
 
+    from hl_bot_online.single_instance import SingleInstanceGuard
+
+    guard = SingleInstanceGuard()
+    if not guard.try_acquire(notify_existing=not args.minimized):
+        return 0
+
     from hl_bot_online.ui.app import HLBotOnlineApp
 
-    app = HLBotOnlineApp(start_minimized=args.minimized)
-    app.run()
+    try:
+        app = HLBotOnlineApp(start_minimized=args.minimized)
+        guard.set_activate_callback(lambda: app.root.after(0, app.show_window))
+        app.run()
+    finally:
+        guard.release()
     return 0
 
 
