@@ -25,6 +25,22 @@ Discord: https://discord.gg/NVFeE5ygF2
 - **Complete Uninstaller**:
   - Built-in **Uninstall App** button (or `python main.py --uninstall` / `uninstall.bat`) stops all running bots, removes Windows startup registry entries, deletes Desktop/Start Menu shortcuts, removes `%LOCALAPPDATA%\HL Bot Online`, and optionally deletes the application folder.
 
+## Prerequisites & Setup Requirements
+
+- **Operating System**: Windows 10 / 11
+- **Python**: Python 3.10 or newer (ensure **Add Python to PATH** is checked during installation)
+- **Microsoft C++ Build Tools *(Mandatory for Voice & Music Bots)***:
+  For full bot support—including **voice and music bot features**—you must **manually download and install the Microsoft C++ Build Tools** from the official Microsoft Visual Studio website:
+
+  👉 **Download here**: [Microsoft Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+
+  **Why this is required:** Discord's voice encryption protocol (used by voice packages such as `PyNaCl` / `libsodium` and Discord voice encryption bindings) relies on native C/C++ extensions. Without the MSVC C++ compiler and Windows SDK installed, `pip` cannot compile or install these voice dependencies for your bots.
+
+  **How to install:**
+  1. Download and run the **Build Tools for Visual Studio** installer from the link above.
+  2. In the **Workloads** tab, check **Desktop development with C++** (ensuring MSVC build tools and the Windows 10/11 SDK are selected).
+  3. Complete the installation and restart **HL Bot Online** (or your terminal) before importing or starting a voice/music bot.
+
 ## Quick Start
 
 ```powershell

@@ -1,3 +1,14 @@
+# HL Bot Online - Runtime Dependencies
+#
+# IMPORTANT: Manual System Requirement for Voice & Music Bots
+# -----------------------------------------------------------
+# For full support (including Discord voice and music bot features), you MUST
+# manually download and install the Microsoft C++ Build Tools from Microsoft:
+#   https://visualstudio.microsoft.com/visual-cpp-build-tools/
+# Select the "Desktop development with C++" workload during installation.
+# This is mandatory to build/install native extensions for Discord's voice
+# encryption protocol (e.g., PyNaCl / voice dependencies).
+
 psutil>=5.9.0
 requests>=2.31.0
 pillow>=10.0.0
