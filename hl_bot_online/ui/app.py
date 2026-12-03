@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional
 
 from hl_bot_online import APP_NAME, APP_VERSION
+from hl_bot_online.backgrounds import resolve_background_path
 from hl_bot_online.bot_runner import BotProcessManager
 from hl_bot_online.config import AppSettings, BotProfile, ConfigStore
 from hl_bot_online.dependencies import detect_dependencies, install_dependencies
@@ -1144,15 +1145,19 @@ class HLBotOnlineApp:
         c.delete("all")
         self._bg_photo = None
 
-        img_path = (self.settings.custom_background_path or "").strip()
-        if img_path and Path(img_path).exists():
+        resolved_bg = resolve_background_path(self.settings.custom_background_path)
+        if resolved_bg is not None:
             try:
-                from PIL import Image, ImageEnhance, ImageTk
+                from PIL import Image, ImageEnhance, ImageOps, ImageTk
 
-                img = Image.open(img_path).convert("RGB")
-                img = img.resize((w, h), Image.Resampling.LANCZOS)
-                img = ImageEnhance.Brightness(img).enhance(0.45)
-                self._bg_photo = ImageTk.PhotoImage(img)
+                with Image.open(resolved_bg) as raw_img:
+                    fitted = ImageOps.fit(
+                        raw_img.convert("RGB"),
+                        (w, h),
+                        method=Image.Resampling.LANCZOS,
+                    )
+                    fitted = ImageEnhance.Brightness(fitted).enhance(0.50)
+                    self._bg_photo = ImageTk.PhotoImage(fitted)
                 c.create_image(0, 0, image=self._bg_photo, anchor="nw")
                 return
             except Exception:  # noqa: BLE001
@@ -1187,7 +1192,7 @@ class HLBotOnlineApp:
             if (
                 hasattr(self, "bg_canvas")
                 and self.bg_canvas.winfo_exists()
-                and not (self.settings.custom_background_path and Path(self.settings.custom_background_path).exists())
+                and resolve_background_path(self.settings.custom_background_path) is None
                 and self._bg_particles
             ):
                 w = max(self.bg_canvas.winfo_width(), 200)

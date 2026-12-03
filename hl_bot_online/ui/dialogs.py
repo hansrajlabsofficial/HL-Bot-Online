@@ -9,6 +9,13 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Dict, List, Optional
 
 from hl_bot_online import APP_NAME, APP_VERSION, GITHUB_URL
+from hl_bot_online.backgrounds import (
+    BUILTIN_BACKGROUNDS,
+    download_background_url,
+    list_saved_custom_backgrounds,
+    resolve_background_path,
+    upload_background_file,
+)
 from hl_bot_online.config import AppSettings
 from hl_bot_online.startup import create_shortcut, get_shortcut_paths, is_startup_enabled, set_startup_enabled
 from hl_bot_online.ui.theme import BACKGROUND_PRESETS, COLORS, FONTS, make_button
@@ -214,7 +221,7 @@ class ImportBotDialog(tk.Toplevel):
 
 
 class BackgroundSelectorDialog(tk.Toplevel):
-    """Select background preset, custom wallpaper image, and UI animation preferences."""
+    """Select background preset, built-in wallpapers, upload local image, or add background URL."""
 
     def __init__(
         self,
@@ -227,7 +234,7 @@ class BackgroundSelectorDialog(tk.Toplevel):
         super().__init__(parent)
         self.title(f"Select Background — {APP_NAME}")
         self.configure(bg=COLORS["bg_root"])
-        self.geometry("520x460")
+        self.geometry("650x640")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -235,9 +242,12 @@ class BackgroundSelectorDialog(tk.Toplevel):
         self.selected_theme = tk.StringVar(
             value=current_theme if current_theme in BACKGROUND_PRESETS else "obsidian"
         )
-        self.custom_path_var = tk.StringVar(value=custom_image_path)
+        self.selected_bg_spec = tk.StringVar(value=custom_image_path or "")
+        self.bg_url_var = tk.StringVar()
+        self.url_status_var = tk.StringVar(value="")
         self.animations_var = tk.BooleanVar(value=animations_enabled)
         self.on_apply = on_apply
+        self._thumb_refs: list = []
 
         self._build_ui()
         self.update_idletasks()
@@ -246,7 +256,7 @@ class BackgroundSelectorDialog(tk.Toplevel):
         self.geometry(f"+{max(px, 20)}+{max(py, 20)}")
 
     def _build_ui(self) -> None:
-        frame = tk.Frame(self, bg=COLORS["bg_root"], padx=20, pady=18)
+        frame = tk.Frame(self, bg=COLORS["bg_root"], padx=20, pady=16)
         frame.pack(fill="both", expand=True)
 
         tk.Label(
@@ -258,21 +268,28 @@ class BackgroundSelectorDialog(tk.Toplevel):
         ).pack(anchor="w")
         tk.Label(
             frame,
-            text="Choose an Obsidian/Dark theme preset or pick a custom background image.",
+            text="Pick a theme preset, choose a built-in wallpaper, upload an image, or add a background URL.",
             bg=COLORS["bg_root"],
             fg=COLORS["text_secondary"],
             font=FONTS["small"],
-        ).pack(anchor="w", pady=(2, 12))
+        ).pack(anchor="w", pady=(2, 10))
 
-        presets_card = tk.Frame(frame, bg=COLORS["bg_card"], padx=14, pady=12)
+        # 1. Color Theme Presets
+        presets_card = tk.Frame(frame, bg=COLORS["bg_card"], padx=12, pady=10)
         presets_card.pack(fill="x")
+        tk.Label(
+            presets_card,
+            text="Color Theme",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_muted"],
+            font=FONTS["small_bold"],
+        ).pack(anchor="w", pady=(0, 4))
 
+        preset_row = tk.Frame(presets_card, bg=COLORS["bg_card"])
+        preset_row.pack(fill="x")
         for key, palette in BACKGROUND_PRESETS.items():
-            row = tk.Frame(presets_card, bg=COLORS["bg_card"])
-            row.pack(fill="x", pady=4)
-
             rb = tk.Radiobutton(
-                row,
+                preset_row,
                 text=palette["label"],
                 value=key,
                 variable=self.selected_theme,
@@ -281,48 +298,64 @@ class BackgroundSelectorDialog(tk.Toplevel):
                 selectcolor=COLORS["bg_input"],
                 activebackground=COLORS["bg_card"],
                 activeforeground=COLORS["text_primary"],
-                font=FONTS["body_bold"],
-                anchor="w",
+                font=FONTS["small_bold"],
             )
-            rb.pack(side="left")
+            rb.pack(side="left", padx=(0, 14))
 
-            swatch_box = tk.Frame(row, bg=COLORS["bg_card"])
-            swatch_box.pack(side="right")
-            for color_key in ("bg_root", "bg_card", "bg_pill_active", "accent"):
-                tk.Label(
-                    swatch_box,
-                    text="  ",
-                    bg=palette[color_key],
-                    relief="solid",
-                    bd=1,
-                ).pack(side="left", padx=2)
-
-        custom_card = tk.Frame(frame, bg=COLORS["bg_card"], padx=14, pady=12)
-        custom_card.pack(fill="x", pady=(12, 0))
+        # 2. Wallpaper Gallery (Built-in + Saved Custom)
+        gallery_card = tk.Frame(frame, bg=COLORS["bg_card"], padx=12, pady=10)
+        gallery_card.pack(fill="both", expand=True, pady=(10, 0))
         tk.Label(
-            custom_card,
-            text="Custom Background Image (optional)",
+            gallery_card,
+            text="Background Wallpaper",
             bg=COLORS["bg_card"],
             fg=COLORS["text_primary"],
             font=FONTS["body_bold"],
-        ).pack(anchor="w")
+        ).pack(anchor="w", pady=(0, 6))
 
-        path_display = tk.Label(
-            custom_card,
-            textvariable=self.custom_path_var,
+        self.gallery_grid = tk.Frame(gallery_card, bg=COLORS["bg_card"])
+        self.gallery_grid.pack(fill="x")
+        self._render_gallery()
+
+        # 3. Upload Background + Add Background URL
+        actions_card = tk.Frame(frame, bg=COLORS["bg_card"], padx=12, pady=10)
+        actions_card.pack(fill="x", pady=(10, 0))
+
+        upload_row = tk.Frame(actions_card, bg=COLORS["bg_card"])
+        upload_row.pack(fill="x", pady=(0, 8))
+        make_button(upload_row, "Upload Background...", self._upload_background, kind="primary").pack(side="left", padx=(0, 8))
+        make_button(upload_row, "Clear Background", lambda: self._select_bg(""), kind="secondary").pack(side="left")
+
+        tk.Label(
+            actions_card,
+            text="Add Background URL",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_primary"],
+            font=FONTS["small_bold"],
+        ).pack(anchor="w", pady=(2, 4))
+
+        url_row = tk.Frame(actions_card, bg=COLORS["bg_card"])
+        url_row.pack(fill="x")
+        url_entry = tk.Entry(
+            url_row,
+            textvariable=self.bg_url_var,
             bg=COLORS["bg_input"],
-            fg=COLORS["text_secondary"],
+            fg=COLORS["text_primary"],
+            insertbackground=COLORS["text_primary"],
+            relief="flat",
             font=FONTS["small"],
-            anchor="w",
-            padx=8,
-            pady=6,
         )
-        path_display.pack(fill="x", pady=(6, 8))
+        url_entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
+        self.add_url_btn = make_button(url_row, "Add URL", self._add_background_url, kind="secondary")
+        self.add_url_btn.pack(side="right")
 
-        img_btns = tk.Frame(custom_card, bg=COLORS["bg_card"])
-        img_btns.pack(fill="x")
-        make_button(img_btns, "Choose Image...", self._pick_image, kind="secondary").pack(side="left", padx=(0, 8))
-        make_button(img_btns, "Clear Image", lambda: self.custom_path_var.set(""), kind="secondary").pack(side="left")
+        tk.Label(
+            actions_card,
+            textvariable=self.url_status_var,
+            bg=COLORS["bg_card"],
+            fg=COLORS["info"],
+            font=FONTS["small"],
+        ).pack(anchor="w", pady=(4, 0))
 
         tk.Checkbutton(
             frame,
@@ -334,28 +367,129 @@ class BackgroundSelectorDialog(tk.Toplevel):
             activebackground=COLORS["bg_root"],
             activeforeground=COLORS["text_primary"],
             font=FONTS["body"],
-        ).pack(anchor="w", pady=(14, 0))
+        ).pack(anchor="w", pady=(10, 0))
 
         bottom = tk.Frame(frame, bg=COLORS["bg_root"])
-        bottom.pack(fill="x", side="bottom", pady=(12, 0))
+        bottom.pack(fill="x", side="bottom", pady=(10, 0))
         make_button(bottom, "Cancel", self.destroy, kind="secondary").pack(side="right", padx=(8, 0))
         make_button(bottom, "Apply Background", self._apply, kind="primary").pack(side="right")
 
-    def _pick_image(self) -> None:
+    def _render_gallery(self) -> None:
+        self._thumb_refs.clear()
+        for child in self.gallery_grid.winfo_children():
+            child.destroy()
+
+        items: List[tuple[str, str]] = list(BUILTIN_BACKGROUNDS)
+        for saved_path in list_saved_custom_backgrounds()[:5]:
+            items.append((str(saved_path), saved_path.stem[:14]))
+
+        current = self.selected_bg_spec.get().strip()
+        cols = 5
+        for idx, (spec, label) in enumerate(items[:10]):
+            r, c = divmod(idx, cols)
+            is_selected = spec == current
+            border_color = COLORS["accent"] if is_selected else COLORS["border"]
+            tile = tk.Frame(
+                self.gallery_grid,
+                bg=border_color,
+                padx=2,
+                pady=2,
+                cursor="hand2",
+            )
+            tile.grid(row=r, column=c, padx=4, pady=4, sticky="nsew")
+
+            inner = tk.Frame(tile, bg=COLORS["bg_input"], width=106, height=74)
+            inner.pack()
+            inner.pack_propagate(False)
+
+            thumb_lbl = self._build_thumb_widget(inner, spec)
+            thumb_lbl.pack(fill="both", expand=True)
+
+            cap = tk.Label(
+                inner,
+                text=label,
+                bg=COLORS["bg_card_alt"],
+                fg=COLORS["text_primary"] if is_selected else COLORS["text_secondary"],
+                font=("Segoe UI", 8, "bold" if is_selected else "normal"),
+            )
+            cap.pack(fill="x", side="bottom")
+
+            for w in (tile, inner, thumb_lbl, cap):
+                w.bind("<Button-1>", lambda _e, s=spec: self._select_bg(s))
+
+    def _build_thumb_widget(self, parent: tk.Misc, spec: str) -> tk.Label:
+        resolved = resolve_background_path(spec)
+        if resolved is not None:
+            try:
+                from PIL import Image, ImageOps, ImageTk
+
+                with Image.open(resolved) as img:
+                    thumb = ImageOps.fit(img.convert("RGB"), (102, 52), method=Image.Resampling.LANCZOS)
+                    photo = ImageTk.PhotoImage(thumb)
+                self._thumb_refs.append(photo)
+                return tk.Label(parent, image=photo, bg=COLORS["bg_console"])
+            except Exception:  # noqa: BLE001
+                pass
+        return tk.Label(parent, text="✦", bg=COLORS["bg_console"], fg=COLORS["text_muted"], font=FONTS["subtitle"])
+
+    def _select_bg(self, spec: str) -> None:
+        self.selected_bg_spec.set(spec)
+        self._render_gallery()
+
+    def _upload_background(self) -> None:
         chosen = filedialog.askopenfilename(
             parent=self,
-            title="Select Background Image",
+            title="Upload Background Image",
             filetypes=[
-                ("Images", "*.png *.jpg *.jpeg *.webp *.bmp"),
+                ("Images", "*.png *.jpg *.jpeg *.webp *.bmp *.gif"),
                 ("All Files", "*.*"),
             ],
         )
-        if chosen:
-            self.custom_path_var.set(chosen)
+        if not chosen:
+            return
+        try:
+            saved = upload_background_file(Path(chosen))
+            self.url_status_var.set(f"Uploaded: {saved.name}")
+            self._select_bg(str(saved))
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_NAME, f"Failed to upload background:\n{exc}", parent=self)
+
+    def _add_background_url(self) -> None:
+        import threading
+
+        url = self.bg_url_var.get().strip()
+        if not url:
+            messagebox.showwarning(APP_NAME, "Please enter an image URL first.", parent=self)
+            return
+
+        self.url_status_var.set("Downloading background image...")
+        self.add_url_btn.configure(state="disabled")
+
+        def _worker() -> None:
+            try:
+                saved = download_background_url(url)
+                def _ok() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self.add_url_btn.configure(state="normal")
+                    self.url_status_var.set(f"Added from URL: {saved.name}")
+                    self.bg_url_var.set("")
+                    self._select_bg(str(saved))
+                self.after(0, _ok)
+            except Exception as exc:  # noqa: BLE001
+                def _err() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self.add_url_btn.configure(state="normal")
+                    self.url_status_var.set("")
+                    messagebox.showerror(APP_NAME, f"Could not load image from URL:\n{exc}", parent=self)
+                self.after(0, _err)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _apply(self) -> None:
         theme = self.selected_theme.get()
-        custom_img = self.custom_path_var.get().strip()
+        custom_img = self.selected_bg_spec.get().strip()
         anims = self.animations_var.get()
         self.destroy()
         self.on_apply(theme, custom_img, anims)
