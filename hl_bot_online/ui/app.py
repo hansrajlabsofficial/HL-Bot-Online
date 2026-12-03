@@ -32,6 +32,7 @@ from hl_bot_online.importer import (
     parse_github_url,
     update_github_bot,
 )
+from hl_bot_online.resource_monitor import SystemMetrics, SystemResourceMonitor
 from hl_bot_online.settings_detector import (
     apply_bot_settings,
     detect_bot_settings,
@@ -52,6 +53,7 @@ from hl_bot_online.ui.theme import (
     PillTabBar,
     RoundedCommandBar,
     apply_dark_theme,
+    draw_rounded_rect,
     interpolate_hex,
     make_button,
     set_theme,
@@ -178,6 +180,14 @@ class HLBotOnlineApp:
             on_output=self._on_shell_output_threadsafe,
             on_done=self._on_shell_done_threadsafe,
         )
+        self.resource_monitor = SystemResourceMonitor()
+        self.latest_metrics = SystemMetrics()
+        self._cpu_history: List[float] = []
+        self._ram_history: List[float] = []
+        self._monitor_bars: Dict[str, tuple[tk.Canvas, tk.StringVar, str]] = {}
+        self._monitor_sampling = False
+        self._metrics_after_id: Optional[str] = None
+        self.live_metrics_var = tk.StringVar(value="Live Monitor: Sampling CPU, RAM, GPU, Disk, Network...")
 
         self.tray = TrayIconController(
             on_open=lambda: self.root.after(0, self.show_window),
@@ -196,9 +206,10 @@ class HLBotOnlineApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
         self.tray.start()
 
-        # Periodic status/uptime refresh & smooth UI animations
+        # Periodic status/uptime refresh, live resource monitor & smooth UI animations
         self._status_after_id = self.root.after(2000, self._tick_status)
         self._anim_after_id = self.root.after(70, self._tick_animations)
+        self._metrics_after_id = self.root.after(450, self._poll_system_metrics)
 
         # First-launch Discord invite auto-open
         self.root.after(400, self._handle_first_launch)
@@ -324,9 +335,27 @@ class HLBotOnlineApp:
 
         self._main_widgets = []
 
+        # Live system metrics strip (always visible across views)
+        metrics_strip = tk.Frame(self.main_area, bg=COLORS["bg_card"], padx=14, pady=7)
+        metrics_strip.grid(row=4, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 8))
+        tk.Label(
+            metrics_strip,
+            text="● LIVE SYSTEM",
+            bg=COLORS["bg_card"],
+            fg=COLORS["success_text"],
+            font=FONTS["small_bold"],
+        ).pack(side="left", padx=(0, 10))
+        tk.Label(
+            metrics_strip,
+            textvariable=self.live_metrics_var,
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_secondary"],
+            font=FONTS["mono"],
+        ).pack(side="left")
+
         # Footer attribution bar
         footer_bar = tk.Frame(self.main_area, bg=COLORS["bg_card"], padx=14, pady=8)
-        footer_bar.grid(row=4, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 12))
+        footer_bar.grid(row=5, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 12))
         tk.Label(
             footer_bar,
             text=f"Owner: {APP_OWNER}",
@@ -566,12 +595,13 @@ class HLBotOnlineApp:
             make_button(controls, "Pull Update", lambda: self._pull_github_bot(bot.id), kind="secondary").pack(side="left", padx=3)
         make_button(controls, "Delete", lambda: self._delete_bot(bot.id), kind="danger").pack(side="left", padx=(6, 0))
 
-        # Pill Tabs: Console | Shell | Configuration | Dependencies & Info
+        # Pill Tabs: Console | Shell | Monitor | Configuration | Dependencies & Info
         self.pill_tabs = PillTabBar(
             self.main_area,
             tabs=[
                 ("console", "Console & Logs"),
                 ("shell", "Shell"),
+                ("monitor", "Monitor"),
                 ("config", "Configuration (.env)"),
                 ("info", "Dependencies & Info"),
             ],
@@ -587,12 +617,14 @@ class HLBotOnlineApp:
 
         console_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=12, pady=12)
         shell_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=12, pady=12)
+        monitor_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=14, pady=14)
         config_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=14, pady=14)
         info_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=14, pady=14)
 
         self._tab_frames = {
             "console": console_tab,
             "shell": shell_tab,
+            "monitor": monitor_tab,
             "config": config_tab,
             "info": info_tab,
         }
@@ -631,6 +663,9 @@ class HLBotOnlineApp:
 
         # --- Interactive Shell Tab ---
         self._build_shell_tab(shell_tab, bot)
+
+        # --- Live System Monitor Tab ---
+        self._build_monitor_tab(monitor_tab)
 
         # --- Configuration Tab ---
         self._build_config_tab(config_tab, bot)
@@ -1160,7 +1195,139 @@ class HLBotOnlineApp:
             return
         if self.active_bot_id:
             self._refresh_status_label(self.active_bot_id)
-        self.root.after(2000, self._tick_status)
+        self._status_after_id = self.root.after(2000, self._tick_status)
+
+    # -------------------------------------------------------- Live Resource Monitor
+    def _build_monitor_tab(self, parent: tk.Frame) -> None:
+        self._monitor_bars.clear()
+        tk.Label(
+            parent,
+            text="Live System Resource Usage (Local)",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_primary"],
+            font=FONTS["subtitle"],
+        ).pack(anchor="w")
+        tk.Label(
+            parent,
+            text="Automatically refreshes CPU, RAM, GPU, Disk, and Network bandwidth every 1.5s.",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_secondary"],
+            font=FONTS["small"],
+        ).pack(anchor="w", pady=(2, 12))
+
+        grid_box = tk.Frame(parent, bg=COLORS["bg_card"])
+        grid_box.pack(fill="x")
+        grid_box.grid_columnconfigure(0, weight=1)
+        grid_box.grid_columnconfigure(1, weight=1)
+
+        cards = [
+            ("cpu", "CPU Usage", COLORS["info"], 0, 0),
+            ("ram", "RAM Memory", COLORS["accent"], 0, 1),
+            ("gpu", "GPU Usage", COLORS["success_text"], 1, 0),
+            ("disk", "Disk Usage", COLORS["warning"], 1, 1),
+        ]
+        for key, title, bar_color, r, c in cards:
+            card = tk.Frame(grid_box, bg=COLORS["bg_card_alt"], padx=12, pady=10)
+            card.grid(row=r, column=c, sticky="ew", padx=5, pady=5)
+            top = tk.Frame(card, bg=COLORS["bg_card_alt"])
+            top.pack(fill="x", pady=(0, 6))
+            tk.Label(top, text=title, bg=COLORS["bg_card_alt"], fg=COLORS["text_primary"], font=FONTS["small_bold"]).pack(side="left")
+            val_var = tk.StringVar(value="--")
+            tk.Label(top, textvariable=val_var, bg=COLORS["bg_card_alt"], fg=COLORS["text_secondary"], font=FONTS["mono"]).pack(side="right")
+
+            bar_canvas = tk.Canvas(card, height=12, bg=COLORS["bg_card_alt"], highlightthickness=0, bd=0)
+            bar_canvas.pack(fill="x")
+            self._monitor_bars[key] = (bar_canvas, val_var, bar_color)
+
+        # Network Card
+        net_card = tk.Frame(parent, bg=COLORS["bg_card_alt"], padx=14, pady=10)
+        net_card.pack(fill="x", padx=5, pady=(6, 10))
+        tk.Label(net_card, text="Network Bandwidth", bg=COLORS["bg_card_alt"], fg=COLORS["text_primary"], font=FONTS["small_bold"]).pack(side="left")
+        self.net_detail_var = tk.StringVar(value="↓ 0.0 KB/s   ↑ 0.0 KB/s")
+        tk.Label(net_card, textvariable=self.net_detail_var, bg=COLORS["bg_card_alt"], fg=COLORS["info"], font=FONTS["mono"]).pack(side="right")
+
+        # Live Sparkline Canvas
+        tk.Label(parent, text="CPU & RAM History", bg=COLORS["bg_card"], fg=COLORS["text_muted"], font=FONTS["small_bold"]).pack(anchor="w", padx=5, pady=(2, 4))
+        self.spark_canvas = tk.Canvas(parent, height=110, bg=COLORS["bg_console"], highlightthickness=0, bd=0)
+        self.spark_canvas.pack(fill="both", expand=True, padx=5)
+        self._render_monitor_widgets()
+
+    def _poll_system_metrics(self) -> None:
+        if self._exiting:
+            return
+        if not self._monitor_sampling:
+            self._monitor_sampling = True
+
+            def _worker() -> None:
+                try:
+                    metrics = self.resource_monitor.sample(include_gpu=True)
+                    if not self._exiting and self.root.winfo_exists():
+                        self.root.after(0, lambda m=metrics: self._apply_system_metrics(m))
+                finally:
+                    self._monitor_sampling = False
+
+            threading.Thread(target=_worker, daemon=True, name="ResourceMonitorThread").start()
+
+        self._metrics_after_id = self.root.after(1500, self._poll_system_metrics)
+
+    def _apply_system_metrics(self, m: SystemMetrics) -> None:
+        self.latest_metrics = m
+        self._cpu_history.append(m.cpu_percent)
+        self._ram_history.append(m.ram_percent)
+        if len(self._cpu_history) > 60:
+            self._cpu_history = self._cpu_history[-60:]
+        if len(self._ram_history) > 60:
+            self._ram_history = self._ram_history[-60:]
+
+        gpu_str = f"{m.gpu_percent:.0f}%" if m.gpu_percent is not None else "N/A"
+        self.live_metrics_var.set(
+            f"CPU {m.cpu_percent:.0f}%  |  RAM {m.ram_percent:.0f}% ({m.ram_used_gb:.1f}/{m.ram_total_gb:.1f} GB)  |  "
+            f"GPU {gpu_str}  |  Disk {m.disk_percent:.0f}%  |  ↓ {m.net_down_kbps:.1f} KB/s  ↑ {m.net_up_kbps:.1f} KB/s"
+        )
+        self._render_monitor_widgets()
+
+    def _render_monitor_widgets(self) -> None:
+        m = self.latest_metrics
+        if hasattr(self, "net_detail_var"):
+            self.net_detail_var.set(f"↓ {m.net_down_kbps:.1f} KB/s   ↑ {m.net_up_kbps:.1f} KB/s")
+
+        values = {
+            "cpu": (m.cpu_percent, f"{m.cpu_percent:.1f}%"),
+            "ram": (m.ram_percent, f"{m.ram_used_gb:.1f} / {m.ram_total_gb:.1f} GB ({m.ram_percent:.0f}%)"),
+            "gpu": (m.gpu_percent or 0.0, f"{m.gpu_percent:.1f}% ({m.gpu_name[:18]})" if m.gpu_percent is not None else "N/A"),
+            "disk": (m.disk_percent, f"{m.disk_used_gb:.0f} / {m.disk_total_gb:.0f} GB ({m.disk_percent:.0f}%)"),
+        }
+        for key, (canvas, var, color) in list(self._monitor_bars.items()):
+            if not canvas.winfo_exists():
+                continue
+            pct, text = values[key]
+            var.set(text)
+            w = max(canvas.winfo_width(), 180)
+            canvas.delete("all")
+            draw_rounded_rect(canvas, 0, 1, w - 1, 11, radius=5, fill=COLORS["bg_console"], outline="")
+            fill_w = max(8, int((w - 2) * max(0.0, min(100.0, pct)) / 100.0)) if pct > 0 else 0
+            if fill_w > 0:
+                draw_rounded_rect(canvas, 0, 1, fill_w, 11, radius=5, fill=color, outline="")
+
+        if hasattr(self, "spark_canvas") and self.spark_canvas.winfo_exists():
+            sc = self.spark_canvas
+            w = max(sc.winfo_width(), 240)
+            h = max(sc.winfo_height(), 90)
+            sc.delete("all")
+            for frac in (0.25, 0.5, 0.75):
+                y = int(h * frac)
+                sc.create_line(0, y, w, y, fill=COLORS["bg_input"], dash=(3, 3))
+
+            for series, color in ((self._ram_history, COLORS["accent"]), (self._cpu_history, COLORS["info"])):
+                if len(series) < 2:
+                    continue
+                pts: List[float] = []
+                step_x = w / max(len(series) - 1, 1)
+                for idx, val in enumerate(series):
+                    x = idx * step_x
+                    y = h - 8 - (max(0.0, min(100.0, val)) / 100.0) * (h - 16)
+                    pts.extend((x, y))
+                sc.create_line(*pts, fill=color, width=2, smooth=True)
 
     # -------------------------------------------------------- Shell Runner & Animations
     def _run_shell_command(self, bot_id: str, command: str) -> None:
@@ -1435,7 +1602,7 @@ class HLBotOnlineApp:
 
     def exit_application(self) -> None:
         self._exiting = True
-        for job_attr in ("_anim_after_id", "_status_after_id", "_bg_redraw_job"):
+        for job_attr in ("_anim_after_id", "_status_after_id", "_metrics_after_id", "_bg_redraw_job"):
             job = getattr(self, job_attr, None)
             if job is not None:
                 try:
