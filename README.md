@@ -16,6 +16,11 @@ Discord: https://discord.gg/NVFeE5ygF2
 - **Automatic Settings & Entrypoint Detection**:
   - Automatically detects bot entrypoints (`bot.py`, `main.py`, `run.py`, etc.).
   - Scans `.env`, `.env.example`, `config.json`, and `os.getenv(...)` / `os.environ[...]` calls to surface tokens and settings in an interactive `.env` editor.
+- **Interactive Bot Shell**: Run commands (`pip list`, `python --version`, `git status`, `ll`, etc.) directly inside each bot's workspace and `.venv`.
+- **Live App Resource Monitor**: Tracks live **CPU, RAM, GPU, Disk, and Network** usage strictly for HL Bot Online and its managed bots with a real-time sparkline chart.
+- **Custom & Animated Backgrounds**: 4 built-in wallpapers, **Upload Background**, **Add Background URL**, theme presets (`Obsidian Navy`, `Cyber Emerald`, `Discord Slate`, `Midnight Violet`), and animated particles across the full application window.
+- **Streamer Mode**: One-click toggle that hides the app from Discord/OBS live streams (`WDA_EXCLUDEFROMCAPTURE`) and masks `.env` values, tokens, webhooks, and local paths with `***`.
+- **Report a Problem**: Built-in **Report Bug** dialog to submit username, optional Project GitHub URL, problem description, and optional log excerpt to Discord support.
 - **Background System Tray Icon**:
   - Minimizes to the Windows system tray (`pystray` with a built-in pure-Win32 `ctypes` fallback) so bots keep running silently in the background.
 - **Launch on Windows Startup**:
@@ -24,6 +29,29 @@ Discord: https://discord.gg/NVFeE5ygF2
   - Checks `https://api.github.com/repos/hansrajlabsofficial/HL-Bot-Online/releases/latest` for newer versions, displays release notes, and downloads release assets.
 - **Complete Uninstaller**:
   - Built-in **Uninstall App** button (or `python main.py --uninstall` / `uninstall.bat`) stops all running bots, removes Windows startup registry entries, deletes Desktop/Start Menu shortcuts, removes `%LOCALAPPDATA%\HL Bot Online`, and optionally deletes the application folder.
+
+## Screenshots
+
+### Welcome Dashboard (GitHub & Local Import)
+![Welcome Dashboard](docs/screenshots/welcome-dashboard.jpg)
+
+### Live App Resource Monitor
+![App Resource Monitor](docs/screenshots/app-monitor.png)
+
+### Bot Configuration (`.env`)
+![Bot Configuration](docs/screenshots/bot-config.png)
+
+### Interactive Bot Shell
+![Interactive Bot Shell](docs/screenshots/bot-shell.png)
+
+### Select Background & Theme
+![Select Background & Theme](docs/screenshots/background-selector.png)
+
+### Settings & Streamer Mode
+![HL Bot Online Settings](docs/screenshots/settings-dialog.png)
+
+### Report a Problem
+![Report a Problem](docs/screenshots/report-problem.png)
 
 ## Prerequisites & Setup Requirements
 
