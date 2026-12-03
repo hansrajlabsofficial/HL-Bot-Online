@@ -2,10 +2,14 @@
 
 APP_NAME = "HL Bot Online"
 APP_VERSION = "1.0.0"
-APP_AUTHOR = "Hansraj Labs"
+APP_OWNER = "VAGHELA HANSRAJ SINH"
+APP_AUTHOR = "HL-Hansraj-Labs"
+APP_COPYRIGHT = "© 2026 | Developed by HL-Hansraj-Labs | All Rights Reserved."
 GITHUB_OWNER = "hansrajlabsofficial"
 GITHUB_REPO = "HL-Bot-Online"
+GITHUB_ORG_URL = f"https://github.com/{GITHUB_OWNER}"
 GITHUB_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}"
+DISCORD_INVITE_URL = "https://discord.gg/NVFeE5ygF2"
 GITHUB_RELEASES_URL = f"{GITHUB_URL}/releases"
 GITHUB_API_LATEST_RELEASE_URL = (
     f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"

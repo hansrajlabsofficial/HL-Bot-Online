@@ -8,11 +8,19 @@ import shutil
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional
 
-from hl_bot_online import APP_NAME, APP_VERSION
+from hl_bot_online import (
+    APP_COPYRIGHT,
+    APP_NAME,
+    APP_OWNER,
+    APP_VERSION,
+    DISCORD_INVITE_URL,
+    GITHUB_ORG_URL,
+)
 from hl_bot_online.backgrounds import resolve_background_path
 from hl_bot_online.bot_runner import BotProcessManager
 from hl_bot_online.config import AppSettings, BotProfile, ConfigStore
@@ -147,8 +155,8 @@ class HLBotOnlineApp:
 
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} v{APP_VERSION}")
-        self.root.geometry("1080x680")
-        self.root.minsize(880, 560)
+        self.root.geometry("1100x710")
+        self.root.minsize(900, 620)
         apply_dark_theme(self.root)
 
         self._logo_photo = None
@@ -189,8 +197,11 @@ class HLBotOnlineApp:
         self.tray.start()
 
         # Periodic status/uptime refresh & smooth UI animations
-        self.root.after(2000, self._tick_status)
-        self.root.after(70, self._tick_animations)
+        self._status_after_id = self.root.after(2000, self._tick_status)
+        self._anim_after_id = self.root.after(70, self._tick_animations)
+
+        # First-launch Discord invite auto-open
+        self.root.after(400, self._handle_first_launch)
 
         # Auto-start flagged bots
         if self.settings.auto_start_bots:
@@ -269,7 +280,23 @@ class HLBotOnlineApp:
         make_button(sidebar_footer, "App Settings", self.open_settings_dialog, kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "Check Updates", lambda: self.check_updates(silent=False), kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "Minimize to Tray", self.hide_to_tray, kind="secondary").pack(fill="x", pady=3)
-        make_button(sidebar_footer, "Uninstall App", self.open_uninstall_dialog, kind="danger").pack(fill="x", pady=(6, 0))
+
+        social_row = tk.Frame(sidebar_footer, bg=COLORS["bg_card"])
+        social_row.pack(fill="x", pady=(6, 3))
+        make_button(
+            social_row,
+            "GitHub",
+            lambda: webbrowser.open(GITHUB_ORG_URL),
+            kind="secondary",
+        ).pack(side="left", fill="x", expand=True, padx=(0, 3))
+        make_button(
+            social_row,
+            "Discord",
+            lambda: webbrowser.open(DISCORD_INVITE_URL),
+            kind="primary",
+        ).pack(side="left", fill="x", expand=True, padx=(3, 0))
+
+        make_button(sidebar_footer, "Uninstall App", self.open_uninstall_dialog, kind="danger").pack(fill="x", pady=(5, 0))
 
         # Main Area (Canvas spanning rest of window with direct grid children)
         self.main_area = tk.Canvas(
@@ -296,6 +323,34 @@ class HLBotOnlineApp:
         make_button(self.update_banner, "View Update", self._open_latest_update_dialog, kind="secondary").pack(side="right")
 
         self._main_widgets = []
+
+        # Footer attribution bar
+        footer_bar = tk.Frame(self.main_area, bg=COLORS["bg_card"], padx=14, pady=8)
+        footer_bar.grid(row=4, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 12))
+        tk.Label(
+            footer_bar,
+            text=f"Owner: {APP_OWNER}",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_primary"],
+            font=FONTS["small_bold"],
+        ).pack(side="left")
+        tk.Label(
+            footer_bar,
+            text=APP_COPYRIGHT,
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_muted"],
+            font=FONTS["small"],
+        ).pack(side="right")
+
+    def _handle_first_launch(self) -> None:
+        if self.settings.first_launch_discord_opened:
+            return
+        self.settings.first_launch_discord_opened = True
+        self.store.save_settings(self.settings)
+        try:
+            webbrowser.open(DISCORD_INVITE_URL)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _load_sidebar_logo(self, parent: tk.Frame) -> None:
         png_path = ensure_app_png_file()
@@ -387,7 +442,7 @@ class HLBotOnlineApp:
         bot = self._get_active_bot()
         if bot is None:
             self.main_area.grid_rowconfigure(2, weight=0)
-            self.main_area.grid_rowconfigure(3, weight=0)
+            self.main_area.grid_rowconfigure(3, weight=1)
             self._render_welcome_import_view()
             return
 
@@ -418,7 +473,7 @@ class HLBotOnlineApp:
 
         # Card 1: GitHub URL
         gh_card = tk.Frame(self.main_area, bg=COLORS["bg_card"], padx=18, pady=18)
-        gh_card.grid(row=2, column=0, sticky="nsew", padx=(20, 10), pady=(0, 16))
+        gh_card.grid(row=2, column=0, sticky="new", padx=(20, 10), pady=(0, 16))
         self._main_widgets.append(gh_card)
         tk.Label(gh_card, text="Import from GitHub URL", bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["subtitle"]).pack(anchor="w")
         tk.Label(gh_card, text="Paste a repository link (e.g. https://github.com/user/bot)", bg=COLORS["bg_card"], fg=COLORS["text_secondary"], font=FONTS["small"]).pack(anchor="w", pady=(4, 10))
@@ -455,7 +510,7 @@ class HLBotOnlineApp:
 
         # Card 2: Local Files
         local_card = tk.Frame(self.main_area, bg=COLORS["bg_card"], padx=18, pady=18)
-        local_card.grid(row=2, column=1, sticky="nsew", padx=(10, 20), pady=(0, 16))
+        local_card.grid(row=2, column=1, sticky="new", padx=(10, 20), pady=(0, 16))
         self._main_widgets.append(local_card)
         tk.Label(local_card, text="Upload Local Bot Files", bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["subtitle"]).pack(anchor="w")
         tk.Label(local_card, text="Select a project folder, Python scripts, or a .zip archive.", bg=COLORS["bg_card"], fg=COLORS["text_secondary"], font=FONTS["small"]).pack(anchor="w", pady=(4, 14))
@@ -1265,7 +1320,8 @@ class HLBotOnlineApp:
                     p[0] = (p[0] + p[2]) % total_w
                     p[1] = (p[1] + p[3]) % total_h
                 self._paint_particles(sb_w)
-        self.root.after(70, self._tick_animations)
+        if not self._exiting and self.root.winfo_exists():
+            self._anim_after_id = self.root.after(70, self._tick_animations)
 
     def open_background_dialog(self) -> None:
         BackgroundSelectorDialog(
@@ -1379,6 +1435,14 @@ class HLBotOnlineApp:
 
     def exit_application(self) -> None:
         self._exiting = True
+        for job_attr in ("_anim_after_id", "_status_after_id", "_bg_redraw_job"):
+            job = getattr(self, job_attr, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, job_attr, None)
         self.shell_runner.stop_all()
         self.process_manager.stop_all()
         self.tray.stop()

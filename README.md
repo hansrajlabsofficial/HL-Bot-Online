@@ -64,3 +64,9 @@ Run `build_exe.bat` or:
 ```powershell
 python -m PyInstaller --noconfirm --onefile --windowed --icon "hl_bot_online\assets\app_icon.ico" --add-data "hl_bot_online\assets;hl_bot_online\assets" --name "HL Bot Online" main.py
 ```
+
+---
+
+**Owner:** VAGHELA HANSRAJ SINH  
+[GitHub](https://github.com/hansrajlabsofficial) · [Discord](https://discord.gg/NVFeE5ygF2)  
+© 2026 | Developed by HL-Hansraj-Labs | All Rights Reserved.

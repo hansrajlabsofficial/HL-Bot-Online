@@ -179,7 +179,8 @@ class TrayIconController:
             return False
 
         try:
-            image = Image.open(self.icon_path)
+            with Image.open(self.icon_path) as raw_img:
+                image = raw_img.copy()
             menu = pystray.Menu(
                 pystray.MenuItem("Open Dashboard", lambda *_: self.on_open(), default=True),
                 pystray.MenuItem(
