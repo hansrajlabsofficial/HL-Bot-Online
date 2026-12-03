@@ -343,15 +343,19 @@ class PillTabBar(tk.Frame):
         self._indicator_w: float = 0.0
         self._anim_id: Optional[str] = None
 
+        self._compute_geometry()
+        track_w = max((r[1] for r in self._tab_rects.values()), default=400) + 8
+
         self.canvas = tk.Canvas(
             self,
+            width=track_w,
             height=42,
             bg=COLORS["bg_root"],
             highlightthickness=0,
             bd=0,
             cursor="hand2",
         )
-        self.canvas.pack(fill="x")
+        self.canvas.pack(anchor="w")
         self.canvas.bind("<Configure>", lambda _e: self._redraw(animate=False))
         self.canvas.bind("<Button-1>", self._on_click)
         self.canvas.bind("<Motion>", self._on_motion)

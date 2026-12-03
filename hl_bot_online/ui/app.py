@@ -138,7 +138,10 @@ class HLBotOnlineApp:
         self._running_dots: List[tk.Label] = []
         self._pulse_step: int = 0
         self._bg_particles: List[List[float]] = []
-        self._bg_photo = None
+        self._sidebar_bg_photo = None
+        self._main_bg_photo = None
+        self._bg_redraw_job: Optional[str] = None
+        self._main_widgets: List[tk.Widget] = []
         self._tray_notified = False
         self._exiting = False
 
@@ -221,52 +224,64 @@ class HLBotOnlineApp:
         self.shell_frame = tk.Frame(self.root, bg=COLORS["bg_root"])
         self.shell_frame.pack(fill="both", expand=True)
 
-        # Left Sidebar
-        self.sidebar = tk.Frame(self.shell_frame, bg=COLORS["bg_sidebar"], width=250)
+        # Left Sidebar (Canvas so full-app background extends behind sidebar too)
+        self.sidebar = tk.Canvas(
+            self.shell_frame,
+            bg=COLORS["bg_sidebar"],
+            width=252,
+            highlightthickness=0,
+            bd=0,
+        )
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
+        self.sidebar.bind("<Configure>", lambda _e: self._schedule_full_bg_render())
 
-        brand = tk.Frame(self.sidebar, bg=COLORS["bg_sidebar"], padx=16, pady=16)
-        brand.pack(fill="x")
+        brand = tk.Frame(self.sidebar, bg=COLORS["bg_card"], padx=14, pady=14)
+        brand.pack(fill="x", padx=12, pady=(12, 8))
 
-        brand_top = tk.Frame(brand, bg=COLORS["bg_sidebar"])
+        brand_top = tk.Frame(brand, bg=COLORS["bg_card"])
         brand_top.pack(fill="x", pady=(0, 10))
         self._load_sidebar_logo(brand_top)
-        brand_titles = tk.Frame(brand_top, bg=COLORS["bg_sidebar"])
+        brand_titles = tk.Frame(brand_top, bg=COLORS["bg_card"])
         brand_titles.pack(side="left", fill="x", expand=True)
-        tk.Label(brand_titles, text=APP_NAME, bg=COLORS["bg_sidebar"], fg=COLORS["text_primary"], font=FONTS["title"]).pack(anchor="w")
-        tk.Label(brand_titles, text=f"Bot Manager · v{APP_VERSION}", bg=COLORS["bg_sidebar"], fg=COLORS["text_muted"], font=FONTS["small"]).pack(anchor="w")
+        tk.Label(brand_titles, text=APP_NAME, bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["title"]).pack(anchor="w")
+        tk.Label(brand_titles, text=f"Bot Manager · v{APP_VERSION}", bg=COLORS["bg_card"], fg=COLORS["text_muted"], font=FONTS["small"]).pack(anchor="w")
 
         make_button(brand, "+ Import Bot", self.open_import_dialog, kind="primary").pack(fill="x")
 
+        bots_card = tk.Frame(self.sidebar, bg=COLORS["bg_card"], padx=10, pady=10)
+        bots_card.pack(fill="both", expand=True, padx=12, pady=(0, 8))
         tk.Label(
-            self.sidebar,
+            bots_card,
             text="MANAGED BOTS",
-            bg=COLORS["bg_sidebar"],
+            bg=COLORS["bg_card"],
             fg=COLORS["text_muted"],
             font=FONTS["small_bold"],
-            padx=16,
-        ).pack(anchor="w", pady=(6, 4))
+            padx=4,
+        ).pack(anchor="w", pady=(0, 6))
 
-        self.bot_list_frame = tk.Frame(self.sidebar, bg=COLORS["bg_sidebar"], padx=10)
+        self.bot_list_frame = tk.Frame(bots_card, bg=COLORS["bg_card"])
         self.bot_list_frame.pack(fill="both", expand=True)
 
-        sidebar_footer = tk.Frame(self.sidebar, bg=COLORS["bg_sidebar"], padx=12, pady=12)
-        sidebar_footer.pack(fill="x", side="bottom")
+        sidebar_footer = tk.Frame(self.sidebar, bg=COLORS["bg_card"], padx=10, pady=10)
+        sidebar_footer.pack(fill="x", side="bottom", padx=12, pady=(0, 12))
         make_button(sidebar_footer, "Select Background", self.open_background_dialog, kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "App Settings", self.open_settings_dialog, kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "Check Updates", lambda: self.check_updates(silent=False), kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "Minimize to Tray", self.hide_to_tray, kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "Uninstall App", self.open_uninstall_dialog, kind="danger").pack(fill="x", pady=(6, 0))
 
-        # Main Area with underlying Animated / Custom Background Canvas
-        self.main_area = tk.Frame(self.shell_frame, bg=COLORS["bg_root"], padx=20, pady=16)
+        # Main Area (Canvas spanning rest of window with direct grid children)
+        self.main_area = tk.Canvas(
+            self.shell_frame,
+            bg=COLORS["bg_root"],
+            highlightthickness=0,
+            bd=0,
+        )
         self.main_area.pack(side="left", fill="both", expand=True)
-
-        self.bg_canvas = tk.Canvas(self.main_area, bg=COLORS["bg_root"], highlightthickness=0, bd=0)
-        self.bg_canvas.place(x=0, y=0, relwidth=1, relheight=1)
-        tk.Misc.lower(self.bg_canvas)
-        self.bg_canvas.bind("<Configure>", lambda _e: self._render_background_canvas())
+        self.main_area.grid_columnconfigure(0, weight=1)
+        self.main_area.grid_columnconfigure(1, weight=1)
+        self.main_area.bind("<Configure>", lambda _e: self._schedule_full_bg_render())
 
         # Update notification banner (hidden until update found)
         self.update_banner = tk.Frame(self.main_area, bg=COLORS["accent"], padx=12, pady=8)
@@ -280,8 +295,7 @@ class HLBotOnlineApp:
         self.update_banner_label.pack(side="left")
         make_button(self.update_banner, "View Update", self._open_latest_update_dialog, kind="secondary").pack(side="right")
 
-        self.content_holder = tk.Frame(self.main_area, bg=COLORS["bg_root"])
-        self.content_holder.pack(fill="both", expand=True)
+        self._main_widgets = []
 
     def _load_sidebar_logo(self, parent: tk.Frame) -> None:
         png_path = ensure_app_png_file()
@@ -299,7 +313,7 @@ class HLBotOnlineApp:
                 self._logo_photo = raw.subsample(factor, factor)
             except Exception:  # noqa: BLE001
                 return
-        tk.Label(parent, image=self._logo_photo, bg=COLORS["bg_sidebar"]).pack(side="left", padx=(0, 10))
+        tk.Label(parent, image=self._logo_photo, bg=COLORS["bg_card"]).pack(side="left", padx=(0, 10))
 
     def _refresh_sidebar(self) -> None:
         self._running_dots.clear()
@@ -310,7 +324,7 @@ class HLBotOnlineApp:
             tk.Label(
                 self.bot_list_frame,
                 text="No bots added yet.",
-                bg=COLORS["bg_sidebar"],
+                bg=COLORS["bg_card"],
                 fg=COLORS["text_muted"],
                 font=FONTS["small"],
                 pady=12,
@@ -331,7 +345,7 @@ class HLBotOnlineApp:
             else:
                 dot_color = COLORS["text_muted"]
 
-            row_bg = COLORS["bg_input"] if selected else COLORS["bg_sidebar"]
+            row_bg = COLORS["bg_input"] if selected else COLORS["bg_card"]
             row = tk.Frame(self.bot_list_frame, bg=row_bg, padx=10, pady=8, cursor="hand2")
             row.pack(fill="x", pady=2)
 
@@ -365,44 +379,47 @@ class HLBotOnlineApp:
         self._render_main_view()
 
     def _render_main_view(self) -> None:
-        for child in self.content_holder.winfo_children():
-            child.destroy()
+        for widget in self._main_widgets:
+            if widget.winfo_exists():
+                widget.destroy()
+        self._main_widgets.clear()
 
         bot = self._get_active_bot()
         if bot is None:
-            self.content_holder.pack_configure(fill="x", expand=False)
+            self.main_area.grid_rowconfigure(2, weight=0)
+            self.main_area.grid_rowconfigure(3, weight=0)
             self._render_welcome_import_view()
             return
 
-        self.content_holder.pack_configure(fill="both", expand=True)
+        self.main_area.grid_rowconfigure(2, weight=0)
+        self.main_area.grid_rowconfigure(3, weight=1)
         self._render_bot_dashboard(bot)
 
     # -------------------------------------------------------- Welcome / Quick Import
     def _render_welcome_import_view(self) -> None:
-        wrapper = tk.Frame(self.content_holder, bg=COLORS["bg_root"])
-        wrapper.pack(fill="both", expand=True)
+        hero = tk.Frame(self.main_area, bg=COLORS["bg_card"], padx=20, pady=16)
+        hero.grid(row=1, column=0, columnspan=2, sticky="ew", padx=20, pady=(16, 14))
+        self._main_widgets.append(hero)
 
         tk.Label(
-            wrapper,
+            hero,
             text=f"Welcome to {APP_NAME}",
-            bg=COLORS["bg_root"],
+            bg=COLORS["bg_card"],
             fg=COLORS["text_primary"],
             font=("Segoe UI", 18, "bold"),
-        ).pack(anchor="w", pady=(8, 4))
+        ).pack(anchor="w")
         tk.Label(
-            wrapper,
+            hero,
             text="Import a Discord bot from GitHub or your local computer. Dependencies and settings are configured automatically.",
-            bg=COLORS["bg_root"],
+            bg=COLORS["bg_card"],
             fg=COLORS["text_secondary"],
             font=FONTS["body"],
-        ).pack(anchor="w", pady=(0, 18))
-
-        columns = tk.Frame(wrapper, bg=COLORS["bg_root"])
-        columns.pack(fill="x")
+        ).pack(anchor="w", pady=(4, 0))
 
         # Card 1: GitHub URL
-        gh_card = tk.Frame(columns, bg=COLORS["bg_card"], padx=18, pady=18)
-        gh_card.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        gh_card = tk.Frame(self.main_area, bg=COLORS["bg_card"], padx=18, pady=18)
+        gh_card.grid(row=2, column=0, sticky="nsew", padx=(20, 10), pady=(0, 16))
+        self._main_widgets.append(gh_card)
         tk.Label(gh_card, text="Import from GitHub URL", bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["subtitle"]).pack(anchor="w")
         tk.Label(gh_card, text="Paste a repository link (e.g. https://github.com/user/bot)", bg=COLORS["bg_card"], fg=COLORS["text_secondary"], font=FONTS["small"]).pack(anchor="w", pady=(4, 10))
 
@@ -437,8 +454,9 @@ class HLBotOnlineApp:
         ).pack(anchor="w")
 
         # Card 2: Local Files
-        local_card = tk.Frame(columns, bg=COLORS["bg_card"], padx=18, pady=18)
-        local_card.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        local_card = tk.Frame(self.main_area, bg=COLORS["bg_card"], padx=18, pady=18)
+        local_card.grid(row=2, column=1, sticky="nsew", padx=(10, 20), pady=(0, 16))
+        self._main_widgets.append(local_card)
         tk.Label(local_card, text="Upload Local Bot Files", bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["subtitle"]).pack(anchor="w")
         tk.Label(local_card, text="Select a project folder, Python scripts, or a .zip archive.", bg=COLORS["bg_card"], fg=COLORS["text_secondary"], font=FONTS["small"]).pack(anchor="w", pady=(4, 14))
 
@@ -468,8 +486,9 @@ class HLBotOnlineApp:
     # -------------------------------------------------------- Bot Dashboard View
     def _render_bot_dashboard(self, bot: BotProfile) -> None:
         # Header Control Bar
-        header = tk.Frame(self.content_holder, bg=COLORS["bg_card"], padx=16, pady=14)
-        header.pack(fill="x", pady=(0, 12))
+        header = tk.Frame(self.main_area, bg=COLORS["bg_card"], padx=16, pady=14)
+        header.grid(row=1, column=0, columnspan=2, sticky="ew", padx=20, pady=(16, 10))
+        self._main_widgets.append(header)
 
         title_col = tk.Frame(header, bg=COLORS["bg_card"])
         title_col.pack(side="left", fill="x", expand=True)
@@ -494,7 +513,7 @@ class HLBotOnlineApp:
 
         # Pill Tabs: Console | Shell | Configuration | Dependencies & Info
         self.pill_tabs = PillTabBar(
-            self.content_holder,
+            self.main_area,
             tabs=[
                 ("console", "Console & Logs"),
                 ("shell", "Shell"),
@@ -504,10 +523,12 @@ class HLBotOnlineApp:
             initial_tab=self.active_tab,
             on_select=self._switch_bot_tab,
         )
-        self.pill_tabs.pack(fill="x", pady=(0, 10))
+        self.pill_tabs.grid(row=2, column=0, columnspan=2, sticky="w", padx=20, pady=(0, 10))
+        self._main_widgets.append(self.pill_tabs)
 
-        tab_stack = tk.Frame(self.content_holder, bg=COLORS["bg_card"])
-        tab_stack.pack(fill="both", expand=True)
+        tab_stack = tk.Frame(self.main_area, bg=COLORS["bg_card"])
+        tab_stack.grid(row=3, column=0, columnspan=2, sticky="nsew", padx=20, pady=(0, 16))
+        self._main_widgets.append(tab_stack)
 
         console_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=12, pady=12)
         shell_tab = tk.Frame(tab_stack, bg=COLORS["bg_card"], padx=12, pady=12)
@@ -1135,15 +1156,35 @@ class HLBotOnlineApp:
         self.shell_logs_by_bot[bot_id] = []
         self._populate_shell_console(bot_id)
 
+    def _schedule_full_bg_render(self) -> None:
+        if self._bg_redraw_job is not None:
+            try:
+                self.root.after_cancel(self._bg_redraw_job)
+            except tk.TclError:
+                pass
+        self._bg_redraw_job = self.root.after(25, self._render_background_canvas)
+
     def _render_background_canvas(self) -> None:
-        if not hasattr(self, "bg_canvas") or not self.bg_canvas.winfo_exists():
+        self._bg_redraw_job = None
+        if (
+            not hasattr(self, "sidebar")
+            or not self.sidebar.winfo_exists()
+            or not hasattr(self, "main_area")
+            or not self.main_area.winfo_exists()
+        ):
             return
-        c = self.bg_canvas
-        w = max(c.winfo_width(), 200)
-        h = max(c.winfo_height(), 200)
-        c.configure(bg=COLORS["bg_root"])
-        c.delete("all")
-        self._bg_photo = None
+
+        sb_w = max(self.sidebar.winfo_width(), 252)
+        main_w = max(self.main_area.winfo_width(), 600)
+        total_w = sb_w + main_w
+        total_h = max(self.sidebar.winfo_height(), self.main_area.winfo_height(), 560)
+
+        self.sidebar.configure(bg=COLORS["bg_sidebar"])
+        self.main_area.configure(bg=COLORS["bg_root"])
+        self.sidebar.delete("all")
+        self.main_area.delete("all")
+        self._sidebar_bg_photo = None
+        self._main_bg_photo = None
 
         resolved_bg = resolve_background_path(self.settings.custom_background_path)
         if resolved_bg is not None:
@@ -1151,14 +1192,20 @@ class HLBotOnlineApp:
                 from PIL import Image, ImageEnhance, ImageOps, ImageTk
 
                 with Image.open(resolved_bg) as raw_img:
-                    fitted = ImageOps.fit(
+                    full_img = ImageOps.fit(
                         raw_img.convert("RGB"),
-                        (w, h),
+                        (total_w, total_h),
                         method=Image.Resampling.LANCZOS,
                     )
-                    fitted = ImageEnhance.Brightness(fitted).enhance(0.50)
-                    self._bg_photo = ImageTk.PhotoImage(fitted)
-                c.create_image(0, 0, image=self._bg_photo, anchor="nw")
+                    full_img = ImageEnhance.Brightness(full_img).enhance(0.58)
+                    left_slice = ImageEnhance.Brightness(full_img.crop((0, 0, sb_w, total_h))).enhance(0.75)
+                    right_slice = full_img.crop((sb_w, 0, total_w, total_h))
+
+                    self._sidebar_bg_photo = ImageTk.PhotoImage(left_slice)
+                    self._main_bg_photo = ImageTk.PhotoImage(right_slice)
+
+                self.sidebar.create_image(0, 0, image=self._sidebar_bg_photo, anchor="nw")
+                self.main_area.create_image(0, 0, image=self._main_bg_photo, anchor="nw")
                 return
             except Exception:  # noqa: BLE001
                 pass
@@ -1167,16 +1214,29 @@ class HLBotOnlineApp:
             rng = random.Random(42)
             self._bg_particles = [
                 [
-                    rng.uniform(0, w),
-                    rng.uniform(0, h),
-                    rng.uniform(-0.35, 0.35),
-                    rng.uniform(-0.35, 0.35),
-                    rng.uniform(1.5, 3.2),
+                    rng.uniform(0, total_w),
+                    rng.uniform(0, total_h),
+                    rng.uniform(-0.38, 0.38),
+                    rng.uniform(-0.38, 0.38),
+                    rng.uniform(1.6, 3.4),
                 ]
-                for _ in range(26)
+                for _ in range(36)
             ]
+        self._paint_particles(sb_w)
+
+    def _paint_particles(self, sb_w: int) -> None:
+        self.sidebar.delete("all")
+        self.main_area.delete("all")
         for px, py, _vx, _vy, r in self._bg_particles:
-            c.create_oval(px - r, py - r, px + r, py + r, fill=COLORS["particle"], outline="")
+            if px < sb_w:
+                self.sidebar.create_oval(
+                    px - r, py - r, px + r, py + r, fill=COLORS["particle"], outline=""
+                )
+            else:
+                mx = px - sb_w
+                self.main_area.create_oval(
+                    mx - r, py - r, mx + r, py + r, fill=COLORS["particle"], outline=""
+                )
 
     def _tick_animations(self) -> None:
         if self._exiting:
@@ -1190,21 +1250,21 @@ class HLBotOnlineApp:
                     dot.configure(fg=pulse_color)
 
             if (
-                hasattr(self, "bg_canvas")
-                and self.bg_canvas.winfo_exists()
+                hasattr(self, "sidebar")
+                and self.sidebar.winfo_exists()
+                and hasattr(self, "main_area")
+                and self.main_area.winfo_exists()
                 and resolve_background_path(self.settings.custom_background_path) is None
                 and self._bg_particles
             ):
-                w = max(self.bg_canvas.winfo_width(), 200)
-                h = max(self.bg_canvas.winfo_height(), 200)
-                self.bg_canvas.delete("all")
+                sb_w = max(self.sidebar.winfo_width(), 252)
+                main_w = max(self.main_area.winfo_width(), 600)
+                total_w = sb_w + main_w
+                total_h = max(self.sidebar.winfo_height(), self.main_area.winfo_height(), 560)
                 for p in self._bg_particles:
-                    p[0] = (p[0] + p[2]) % w
-                    p[1] = (p[1] + p[3]) % h
-                    r = p[4]
-                    self.bg_canvas.create_oval(
-                        p[0] - r, p[1] - r, p[0] + r, p[1] + r, fill=COLORS["particle"], outline=""
-                    )
+                    p[0] = (p[0] + p[2]) % total_w
+                    p[1] = (p[1] + p[3]) % total_h
+                self._paint_particles(sb_w)
         self.root.after(70, self._tick_animations)
 
     def open_background_dialog(self) -> None:
@@ -1261,7 +1321,7 @@ class HLBotOnlineApp:
             self.update_banner_label.configure(
                 text=f"Update available: {result.latest_version} (current v{result.current_version})"
             )
-            self.update_banner.pack(fill="x", pady=(0, 12), before=self.content_holder)
+            self.update_banner.grid(row=0, column=0, columnspan=2, sticky="ew", padx=20, pady=(16, 0))
             if not silent:
                 UpdateDialog(self.root, result)
         elif not silent:
