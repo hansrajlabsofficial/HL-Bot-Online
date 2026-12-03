@@ -1,0 +1,1056 @@
+"""Main Tkinter Dashboard application for HL Bot Online."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Dict, List, Optional
+
+from hl_bot_online import APP_NAME, APP_VERSION
+from hl_bot_online.bot_runner import BotProcessManager
+from hl_bot_online.config import AppSettings, BotProfile, ConfigStore
+from hl_bot_online.dependencies import detect_dependencies, install_dependencies
+from hl_bot_online.importer import (
+    import_from_github,
+    import_local_files,
+    import_local_folder,
+    parse_github_url,
+    update_github_bot,
+)
+from hl_bot_online.settings_detector import (
+    apply_bot_settings,
+    detect_bot_settings,
+    detect_entrypoints,
+)
+from hl_bot_online.tray import TrayIconController, ensure_app_icon_file, ensure_app_png_file
+from hl_bot_online.ui.dialogs import (
+    AppSettingsDialog,
+    ImportBotDialog,
+    UninstallDialog,
+    UpdateDialog,
+)
+from hl_bot_online.ui.theme import COLORS, FONTS, apply_dark_theme, make_button
+from hl_bot_online.uninstaller import perform_uninstall
+from hl_bot_online.updater import UpdateCheckResult, check_for_updates
+
+
+class EnvRowWidget:
+    """Editable key/value row for environment/configuration variables."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        key: str,
+        value: str,
+        on_remove,
+    ) -> None:
+        self.frame = tk.Frame(parent, bg=COLORS["bg_card"])
+        self.frame.pack(fill="x", pady=3)
+
+        self.key_var = tk.StringVar(value=key)
+        self.val_var = tk.StringVar(value=value)
+        is_secret = any(word in key.upper() for word in ("TOKEN", "SECRET", "KEY", "PASSWORD"))
+        self.masked = tk.BooleanVar(value=is_secret)
+
+        self.key_entry = tk.Entry(
+            self.frame,
+            textvariable=self.key_var,
+            bg=COLORS["bg_input"],
+            fg=COLORS["text_primary"],
+            insertbackground=COLORS["text_primary"],
+            relief="flat",
+            font=FONTS["mono"],
+            width=22,
+        )
+        self.key_entry.pack(side="left", ipady=5, padx=(0, 6))
+
+        self.val_entry = tk.Entry(
+            self.frame,
+            textvariable=self.val_var,
+            bg=COLORS["bg_input"],
+            fg=COLORS["text_primary"],
+            insertbackground=COLORS["text_primary"],
+            relief="flat",
+            font=FONTS["mono"],
+            show="*" if is_secret else "",
+        )
+        self.val_entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
+
+        self.toggle_btn = make_button(
+            self.frame,
+            "Show" if is_secret else "Hide",
+            self._toggle_mask,
+            kind="secondary",
+        )
+        self.toggle_btn.configure(padx=8, pady=3)
+        self.toggle_btn.pack(side="left", padx=(0, 4))
+
+        rm_btn = make_button(self.frame, "✕", lambda: on_remove(self), kind="secondary")
+        rm_btn.configure(padx=8, pady=3)
+        rm_btn.pack(side="left")
+
+    def _toggle_mask(self) -> None:
+        if self.masked.get():
+            self.masked.set(False)
+            self.val_entry.configure(show="")
+            self.toggle_btn.configure(text="Hide")
+        else:
+            self.masked.set(True)
+            self.val_entry.configure(show="*")
+            self.toggle_btn.configure(text="Show")
+
+
+class HLBotOnlineApp:
+    """Main desktop controller tying UI, runner, tray, startup, and updates together."""
+
+    def __init__(self, start_minimized: bool = False) -> None:
+        self.store = ConfigStore()
+        self.settings: AppSettings = self.store.load_settings()
+        self.bots: List[BotProfile] = self.store.load_bots()
+        self.active_bot_id: Optional[str] = self._resolve_initial_bot_id()
+
+        self.logs_by_bot: Dict[str, List[str]] = {}
+        self.busy_bots: set[str] = set()
+        self.env_rows: List[EnvRowWidget] = []
+        self.latest_update: Optional[UpdateCheckResult] = None
+        self._tray_notified = False
+        self._exiting = False
+
+        self.root = tk.Tk()
+        self.root.title(f"{APP_NAME} v{APP_VERSION}")
+        self.root.geometry("1080x680")
+        self.root.minsize(880, 560)
+        apply_dark_theme(self.root)
+
+        self._logo_photo = None
+        try:
+            ico_path = ensure_app_icon_file(self.store.data_dir)
+            self.root.iconbitmap(default=str(ico_path))
+            png_path = ensure_app_png_file()
+            if png_path is not None:
+                self._window_icon_photo = tk.PhotoImage(file=str(png_path))
+                self.root.iconphoto(True, self._window_icon_photo)
+        except Exception:  # noqa: BLE001
+            pass
+
+        self.process_manager = BotProcessManager(
+            on_log=self._on_bot_log_threadsafe,
+            on_state_change=self._on_bot_state_threadsafe,
+        )
+
+        self.tray = TrayIconController(
+            on_open=lambda: self.root.after(0, self.show_window),
+            on_toggle_bot=lambda: self.root.after(0, self.toggle_active_bot),
+            on_restart_bot=lambda: self.root.after(0, self.restart_active_bot),
+            on_check_updates=lambda: self.root.after(0, lambda: self.check_updates(silent=False)),
+            on_exit=lambda: self.root.after(0, self.exit_application),
+            get_bot_running=self._is_active_bot_running,
+            icon_dir=self.store.data_dir,
+        )
+
+        self._build_layout()
+        self._refresh_sidebar()
+        self._render_main_view()
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
+        self.tray.start()
+
+        # Periodic status/uptime refresh
+        self.root.after(2000, self._tick_status)
+
+        # Auto-start flagged bots
+        if self.settings.auto_start_bots:
+            self.root.after(500, self._autostart_bots)
+
+        # Background GitHub Releases update check
+        if self.settings.check_updates_on_startup:
+            self.root.after(1500, lambda: self.check_updates(silent=True))
+
+        if start_minimized or self.settings.start_minimized:
+            self.root.withdraw()
+
+    def _resolve_initial_bot_id(self) -> Optional[str]:
+        if self.settings.active_bot_id and any(b.id == self.settings.active_bot_id for b in self.bots):
+            return self.settings.active_bot_id
+        return self.bots[0].id if self.bots else None
+
+    def _get_active_bot(self) -> Optional[BotProfile]:
+        if not self.active_bot_id:
+            return None
+        for b in self.bots:
+            if b.id == self.active_bot_id:
+                return b
+        return None
+
+    def _is_active_bot_running(self) -> bool:
+        return bool(self.active_bot_id and self.process_manager.is_running(self.active_bot_id))
+
+    # ------------------------------------------------------------------ Layout
+    def _build_layout(self) -> None:
+        shell = tk.Frame(self.root, bg=COLORS["bg_root"])
+        shell.pack(fill="both", expand=True)
+
+        # Left Sidebar
+        self.sidebar = tk.Frame(shell, bg=COLORS["bg_sidebar"], width=250)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+
+        brand = tk.Frame(self.sidebar, bg=COLORS["bg_sidebar"], padx=16, pady=16)
+        brand.pack(fill="x")
+
+        brand_top = tk.Frame(brand, bg=COLORS["bg_sidebar"])
+        brand_top.pack(fill="x", pady=(0, 10))
+        self._load_sidebar_logo(brand_top)
+        brand_titles = tk.Frame(brand_top, bg=COLORS["bg_sidebar"])
+        brand_titles.pack(side="left", fill="x", expand=True)
+        tk.Label(brand_titles, text=APP_NAME, bg=COLORS["bg_sidebar"], fg=COLORS["text_primary"], font=FONTS["title"]).pack(anchor="w")
+        tk.Label(brand_titles, text=f"Bot Manager · v{APP_VERSION}", bg=COLORS["bg_sidebar"], fg=COLORS["text_muted"], font=FONTS["small"]).pack(anchor="w")
+
+        make_button(brand, "+ Import Bot", self.open_import_dialog, kind="primary").pack(fill="x")
+
+        tk.Label(
+            self.sidebar,
+            text="MANAGED BOTS",
+            bg=COLORS["bg_sidebar"],
+            fg=COLORS["text_muted"],
+            font=FONTS["small_bold"],
+            padx=16,
+        ).pack(anchor="w", pady=(6, 4))
+
+        self.bot_list_frame = tk.Frame(self.sidebar, bg=COLORS["bg_sidebar"], padx=10)
+        self.bot_list_frame.pack(fill="both", expand=True)
+
+        sidebar_footer = tk.Frame(self.sidebar, bg=COLORS["bg_sidebar"], padx=12, pady=12)
+        sidebar_footer.pack(fill="x", side="bottom")
+        make_button(sidebar_footer, "App Settings", self.open_settings_dialog, kind="secondary").pack(fill="x", pady=3)
+        make_button(sidebar_footer, "Check Updates", lambda: self.check_updates(silent=False), kind="secondary").pack(fill="x", pady=3)
+        make_button(sidebar_footer, "Minimize to Tray", self.hide_to_tray, kind="secondary").pack(fill="x", pady=3)
+        make_button(sidebar_footer, "Uninstall App", self.open_uninstall_dialog, kind="danger").pack(fill="x", pady=(6, 0))
+
+        # Main Area
+        self.main_area = tk.Frame(shell, bg=COLORS["bg_root"], padx=20, pady=16)
+        self.main_area.pack(side="left", fill="both", expand=True)
+
+        # Update notification banner (hidden until update found)
+        self.update_banner = tk.Frame(self.main_area, bg=COLORS["accent"], padx=12, pady=8)
+        self.update_banner_label = tk.Label(
+            self.update_banner,
+            text="",
+            bg=COLORS["accent"],
+            fg=COLORS["text_primary"],
+            font=FONTS["small_bold"],
+        )
+        self.update_banner_label.pack(side="left")
+        make_button(self.update_banner, "View Update", self._open_latest_update_dialog, kind="secondary").pack(side="right")
+
+        self.content_holder = tk.Frame(self.main_area, bg=COLORS["bg_root"])
+        self.content_holder.pack(fill="both", expand=True)
+
+    def _load_sidebar_logo(self, parent: tk.Frame) -> None:
+        png_path = ensure_app_png_file()
+        if png_path is None:
+            return
+        try:
+            from PIL import Image, ImageTk
+
+            img = Image.open(png_path).resize((40, 40), Image.Resampling.LANCZOS)
+            self._logo_photo = ImageTk.PhotoImage(img)
+        except Exception:  # noqa: BLE001
+            try:
+                raw = tk.PhotoImage(file=str(png_path))
+                factor = max(1, raw.width() // 40)
+                self._logo_photo = raw.subsample(factor, factor)
+            except Exception:  # noqa: BLE001
+                return
+        tk.Label(parent, image=self._logo_photo, bg=COLORS["bg_sidebar"]).pack(side="left", padx=(0, 10))
+
+    def _refresh_sidebar(self) -> None:
+        for child in self.bot_list_frame.winfo_children():
+            child.destroy()
+
+        if not self.bots:
+            tk.Label(
+                self.bot_list_frame,
+                text="No bots added yet.",
+                bg=COLORS["bg_sidebar"],
+                fg=COLORS["text_muted"],
+                font=FONTS["small"],
+                pady=12,
+            ).pack(anchor="w", padx=6)
+            return
+
+        for bot in self.bots:
+            selected = bot.id == self.active_bot_id
+            status = self.process_manager.get_status(bot.id)
+            if bot.id in self.busy_bots:
+                dot_color = COLORS["warning"]
+            elif status.state == "running":
+                dot_color = COLORS["success_text"]
+            elif status.state in ("starting", "restarting"):
+                dot_color = COLORS["warning"]
+            elif status.state == "error":
+                dot_color = COLORS["danger"]
+            else:
+                dot_color = COLORS["text_muted"]
+
+            row_bg = COLORS["bg_input"] if selected else COLORS["bg_sidebar"]
+            row = tk.Frame(self.bot_list_frame, bg=row_bg, padx=10, pady=8, cursor="hand2")
+            row.pack(fill="x", pady=2)
+
+            dot = tk.Label(row, text="●", bg=row_bg, fg=dot_color, font=FONTS["small_bold"])
+            dot.pack(side="left", padx=(0, 8))
+
+            name_lbl = tk.Label(
+                row,
+                text=bot.name,
+                bg=row_bg,
+                fg=COLORS["text_primary"] if selected else COLORS["text_secondary"],
+                font=FONTS["body_bold"] if selected else FONTS["body"],
+                anchor="w",
+            )
+            name_lbl.pack(side="left", fill="x", expand=True)
+
+            badge_text = "GH" if bot.source_type == "github" else "LOCAL"
+            badge = tk.Label(row, text=badge_text, bg=row_bg, fg=COLORS["text_muted"], font=FONTS["small"])
+            badge.pack(side="right")
+
+            for widget in (row, dot, name_lbl, badge):
+                widget.bind("<Button-1>", lambda _e, bid=bot.id: self._select_bot(bid))
+
+    def _select_bot(self, bot_id: str) -> None:
+        self.active_bot_id = bot_id
+        self.settings.active_bot_id = bot_id
+        self.store.save_settings(self.settings)
+        self._refresh_sidebar()
+        self._render_main_view()
+
+    def _render_main_view(self) -> None:
+        for child in self.content_holder.winfo_children():
+            child.destroy()
+
+        bot = self._get_active_bot()
+        if bot is None:
+            self._render_welcome_import_view()
+            return
+
+        self._render_bot_dashboard(bot)
+
+    # -------------------------------------------------------- Welcome / Quick Import
+    def _render_welcome_import_view(self) -> None:
+        wrapper = tk.Frame(self.content_holder, bg=COLORS["bg_root"])
+        wrapper.pack(fill="both", expand=True)
+
+        tk.Label(
+            wrapper,
+            text=f"Welcome to {APP_NAME}",
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_primary"],
+            font=("Segoe UI", 18, "bold"),
+        ).pack(anchor="w", pady=(8, 4))
+        tk.Label(
+            wrapper,
+            text="Import a Discord bot from GitHub or your local computer. Dependencies and settings are configured automatically.",
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_secondary"],
+            font=FONTS["body"],
+        ).pack(anchor="w", pady=(0, 18))
+
+        columns = tk.Frame(wrapper, bg=COLORS["bg_root"])
+        columns.pack(fill="x")
+
+        # Card 1: GitHub URL
+        gh_card = tk.Frame(columns, bg=COLORS["bg_card"], padx=18, pady=18)
+        gh_card.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        tk.Label(gh_card, text="Import from GitHub URL", bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["subtitle"]).pack(anchor="w")
+        tk.Label(gh_card, text="Paste a repository link (e.g. https://github.com/user/bot)", bg=COLORS["bg_card"], fg=COLORS["text_secondary"], font=FONTS["small"]).pack(anchor="w", pady=(4, 10))
+
+        self.welcome_gh_url = tk.StringVar()
+        tk.Entry(
+            gh_card,
+            textvariable=self.welcome_gh_url,
+            bg=COLORS["bg_input"],
+            fg=COLORS["text_primary"],
+            insertbackground=COLORS["text_primary"],
+            relief="flat",
+            font=FONTS["body"],
+        ).pack(fill="x", ipady=7, pady=(0, 10))
+
+        self.welcome_gh_name = tk.StringVar()
+        tk.Label(gh_card, text="Display Name (optional)", bg=COLORS["bg_card"], fg=COLORS["text_muted"], font=FONTS["small"]).pack(anchor="w")
+        tk.Entry(
+            gh_card,
+            textvariable=self.welcome_gh_name,
+            bg=COLORS["bg_input"],
+            fg=COLORS["text_primary"],
+            insertbackground=COLORS["text_primary"],
+            relief="flat",
+            font=FONTS["body"],
+        ).pack(fill="x", ipady=7, pady=(4, 14))
+
+        make_button(
+            gh_card,
+            "Clone & Auto-Setup",
+            lambda: self._start_github_import(self.welcome_gh_url.get(), self.welcome_gh_name.get()),
+            kind="primary",
+        ).pack(anchor="w")
+
+        # Card 2: Local Files
+        local_card = tk.Frame(columns, bg=COLORS["bg_card"], padx=18, pady=18)
+        local_card.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        tk.Label(local_card, text="Upload Local Bot Files", bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["subtitle"]).pack(anchor="w")
+        tk.Label(local_card, text="Select a project folder, Python scripts, or a .zip archive.", bg=COLORS["bg_card"], fg=COLORS["text_secondary"], font=FONTS["small"]).pack(anchor="w", pady=(4, 14))
+
+        make_button(local_card, "Choose Bot Folder...", self._quick_pick_folder, kind="primary").pack(fill="x", pady=(0, 8))
+        make_button(local_card, "Choose Bot File(s) / .zip...", self._quick_pick_files, kind="secondary").pack(fill="x")
+
+    def _quick_pick_folder(self) -> None:
+        folder = filedialog.askdirectory(parent=self.root, title="Select Discord Bot Folder")
+        if folder:
+            p = Path(folder)
+            self._start_local_folder_import(p, p.name)
+
+    def _quick_pick_files(self) -> None:
+        files = filedialog.askopenfilenames(
+            parent=self.root,
+            title="Select Bot Files or .zip Archive",
+            filetypes=[
+                ("Bot Files & Archives", "*.py *.zip *.txt *.env *.json *.yml *.yaml *.js"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if files:
+            paths = [Path(f) for f in files]
+            name = paths[0].stem if len(paths) == 1 else paths[0].parent.name
+            self._start_local_files_import(paths, name)
+
+    # -------------------------------------------------------- Bot Dashboard View
+    def _render_bot_dashboard(self, bot: BotProfile) -> None:
+        # Header Control Bar
+        header = tk.Frame(self.content_holder, bg=COLORS["bg_card"], padx=16, pady=14)
+        header.pack(fill="x", pady=(0, 12))
+
+        title_col = tk.Frame(header, bg=COLORS["bg_card"])
+        title_col.pack(side="left", fill="x", expand=True)
+
+        tk.Label(title_col, text=bot.name, bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["title"]).pack(anchor="w")
+        self.status_detail_var = tk.StringVar(value="")
+        tk.Label(title_col, textvariable=self.status_detail_var, bg=COLORS["bg_card"], fg=COLORS["text_secondary"], font=FONTS["small"]).pack(anchor="w", pady=(2, 0))
+
+        controls = tk.Frame(header, bg=COLORS["bg_card"])
+        controls.pack(side="right")
+
+        self.start_btn = make_button(controls, "Start Bot", lambda: self.start_bot(bot.id), kind="success")
+        self.start_btn.pack(side="left", padx=3)
+        self.stop_btn = make_button(controls, "Stop", lambda: self.stop_bot(bot.id), kind="danger")
+        self.stop_btn.pack(side="left", padx=3)
+        self.restart_btn = make_button(controls, "Restart", lambda: self.restart_bot(bot.id), kind="secondary")
+        self.restart_btn.pack(side="left", padx=3)
+        make_button(controls, "Reinstall Deps", lambda: self._reinstall_deps(bot.id), kind="secondary").pack(side="left", padx=3)
+        if bot.source_type == "github":
+            make_button(controls, "Pull Update", lambda: self._pull_github_bot(bot.id), kind="secondary").pack(side="left", padx=3)
+        make_button(controls, "Delete", lambda: self._delete_bot(bot.id), kind="danger").pack(side="left", padx=(6, 0))
+
+        # Tabs: Console | Configuration | Project & Dependencies
+        notebook = ttk.Notebook(self.content_holder)
+        notebook.pack(fill="both", expand=True)
+
+        console_tab = tk.Frame(notebook, bg=COLORS["bg_card"], padx=12, pady=12)
+        config_tab = tk.Frame(notebook, bg=COLORS["bg_card"], padx=14, pady=14)
+        info_tab = tk.Frame(notebook, bg=COLORS["bg_card"], padx=14, pady=14)
+
+        notebook.add(console_tab, text="  Console & Logs  ")
+        notebook.add(config_tab, text="  Configuration (.env)  ")
+        notebook.add(info_tab, text="  Dependencies & Info  ")
+
+        # --- Console Tab ---
+        console_toolbar = tk.Frame(console_tab, bg=COLORS["bg_card"])
+        console_toolbar.pack(fill="x", pady=(0, 8))
+        tk.Label(console_toolbar, text="Live Bot Output", bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["subtitle"]).pack(side="left")
+        make_button(console_toolbar, "Open Folder", lambda: self._open_bot_folder(bot), kind="secondary").pack(side="right", padx=(6, 0))
+        make_button(console_toolbar, "Clear Console", lambda: self._clear_bot_logs(bot.id), kind="secondary").pack(side="right")
+
+        console_wrap = tk.Frame(console_tab, bg=COLORS["bg_console"])
+        console_wrap.pack(fill="both", expand=True)
+
+        self.console_text = tk.Text(
+            console_wrap,
+            bg=COLORS["bg_console"],
+            fg=COLORS["text_primary"],
+            font=FONTS["mono"],
+            relief="flat",
+            wrap="word",
+            padx=10,
+            pady=8,
+            state="disabled",
+        )
+        scroll = ttk.Scrollbar(console_wrap, orient="vertical", command=self.console_text.yview)
+        self.console_text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.console_text.pack(side="left", fill="both", expand=True)
+
+        self.console_text.tag_configure("system", foreground=COLORS["info"])
+        self.console_text.tag_configure("error", foreground="#FF6B6B")
+        self.console_text.tag_configure("normal", foreground=COLORS["text_primary"])
+
+        self._populate_console(bot.id)
+
+        # --- Configuration Tab ---
+        self._build_config_tab(config_tab, bot)
+
+        # --- Dependencies & Info Tab ---
+        self._build_info_tab(info_tab, bot)
+
+        self._update_control_buttons(bot.id)
+
+    def _build_config_tab(self, parent: tk.Frame, bot: BotProfile) -> None:
+        top_grid = tk.Frame(parent, bg=COLORS["bg_card"])
+        top_grid.pack(fill="x", pady=(0, 12))
+
+        tk.Label(top_grid, text="Entrypoint Script", bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["body_bold"]).grid(row=0, column=0, sticky="w", pady=4)
+
+        _, candidates = detect_entrypoints(Path(bot.workspace_dir))
+        if bot.entrypoint and bot.entrypoint not in candidates:
+            candidates.insert(0, bot.entrypoint)
+        self.entrypoint_var = tk.StringVar(value=bot.entrypoint)
+        combo = ttk.Combobox(top_grid, textvariable=self.entrypoint_var, values=candidates, width=36)
+        combo.grid(row=0, column=1, sticky="w", padx=(12, 8), pady=4)
+
+        self.auto_restart_var = tk.BooleanVar(value=bot.auto_restart)
+        self.auto_start_var = tk.BooleanVar(value=bot.auto_start)
+
+        flags_row = tk.Frame(parent, bg=COLORS["bg_card"])
+        flags_row.pack(fill="x", pady=(0, 12))
+        tk.Checkbutton(
+            flags_row,
+            text="Auto-restart bot if it crashes",
+            variable=self.auto_restart_var,
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_primary"],
+            selectcolor=COLORS["bg_input"],
+            activebackground=COLORS["bg_card"],
+            activeforeground=COLORS["text_primary"],
+            font=FONTS["body"],
+        ).pack(side="left", padx=(0, 18))
+        tk.Checkbutton(
+            flags_row,
+            text="Auto-start bot when HL Bot Online opens",
+            variable=self.auto_start_var,
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_primary"],
+            selectcolor=COLORS["bg_input"],
+            activebackground=COLORS["bg_card"],
+            activeforeground=COLORS["text_primary"],
+            font=FONTS["body"],
+        ).pack(side="left")
+
+        env_header = tk.Frame(parent, bg=COLORS["bg_card"])
+        env_header.pack(fill="x", pady=(4, 6))
+        tk.Label(env_header, text="Environment & Bot Settings (.env)", bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["subtitle"]).pack(side="left")
+        make_button(env_header, "+ Add Variable", self._add_blank_env_row, kind="secondary").pack(side="right", padx=(6, 0))
+        make_button(env_header, "Re-Detect Keys", lambda: self._redetect_env(bot), kind="secondary").pack(side="right")
+
+        # Scrollable container for env rows
+        canvas_wrap = tk.Frame(parent, bg=COLORS["bg_card"])
+        canvas_wrap.pack(fill="both", expand=True)
+        canvas = tk.Canvas(canvas_wrap, bg=COLORS["bg_card"], highlightthickness=0)
+        vsb = ttk.Scrollbar(canvas_wrap, orient="vertical", command=canvas.yview)
+        self.env_rows_container = tk.Frame(canvas, bg=COLORS["bg_card"])
+        self.env_rows_container.bind(
+            "<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        win_id = canvas.create_window((0, 0), window=self.env_rows_container, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        self.env_rows = []
+        detected = detect_bot_settings(Path(bot.workspace_dir), existing_env=bot.env_vars)
+        for k, v in detected.items():
+            self._append_env_row(k, v)
+
+        save_row = tk.Frame(parent, bg=COLORS["bg_card"])
+        save_row.pack(fill="x", pady=(10, 0))
+        make_button(save_row, "Save Configuration", lambda: self._save_bot_config(bot.id), kind="primary").pack(side="right")
+
+    def _append_env_row(self, key: str = "", value: str = "") -> None:
+        row = EnvRowWidget(self.env_rows_container, key, value, self._remove_env_row)
+        self.env_rows.append(row)
+
+    def _add_blank_env_row(self) -> None:
+        self._append_env_row("", "")
+
+    def _remove_env_row(self, row: EnvRowWidget) -> None:
+        if row in self.env_rows:
+            self.env_rows.remove(row)
+        row.frame.destroy()
+
+    def _redetect_env(self, bot: BotProfile) -> None:
+        current = {r.key_var.get().strip(): r.val_var.get() for r in self.env_rows if r.key_var.get().strip()}
+        detected = detect_bot_settings(Path(bot.workspace_dir), existing_env=current)
+        for row in list(self.env_rows):
+            row.frame.destroy()
+        self.env_rows.clear()
+        for k, v in detected.items():
+            self._append_env_row(k, v)
+
+    def _save_bot_config(self, bot_id: str) -> None:
+        bot = self.store.get_bot(bot_id)
+        if not bot:
+            return
+        env_map: Dict[str, str] = {}
+        for row in self.env_rows:
+            k = row.key_var.get().strip()
+            if k:
+                env_map[k] = row.val_var.get()
+
+        bot.entrypoint = self.entrypoint_var.get().strip()
+        bot.auto_restart = self.auto_restart_var.get()
+        bot.auto_start = self.auto_start_var.get()
+        bot.env_vars = env_map
+        apply_bot_settings(Path(bot.workspace_dir), env_map)
+        self.store.upsert_bot(bot)
+        self.bots = self.store.load_bots()
+        self._on_bot_log_threadsafe(bot.id, "[HL Bot Online] Configuration saved to .env and profile.")
+        messagebox.showinfo(APP_NAME, "Bot configuration saved!", parent=self.root)
+
+    def _build_info_tab(self, parent: tk.Frame, bot: BotProfile) -> None:
+        plan = detect_dependencies(Path(bot.workspace_dir))
+        info_lines = [
+            ("Bot ID", bot.id),
+            ("Source Type", bot.source_type.upper()),
+            ("Source", bot.source_location),
+            ("Workspace", bot.workspace_dir),
+            ("Virtual Env", bot.venv_dir),
+            ("Runtime", plan.runtime),
+            ("Dependency Source", plan.source),
+            ("Packages", ", ".join(plan.packages) if plan.packages else "None detected"),
+        ]
+        for label, val in info_lines:
+            row = tk.Frame(parent, bg=COLORS["bg_card"])
+            row.pack(fill="x", pady=4)
+            tk.Label(row, text=f"{label}:", bg=COLORS["bg_card"], fg=COLORS["text_muted"], font=FONTS["small_bold"], width=18, anchor="w").pack(side="left")
+            tk.Label(row, text=val, bg=COLORS["bg_card"], fg=COLORS["text_primary"], font=FONTS["small"], anchor="w", wraplength=540, justify="left").pack(side="left", fill="x", expand=True)
+
+    # -------------------------------------------------------- Import Workflows
+    def open_import_dialog(self) -> None:
+        ImportBotDialog(
+            self.root,
+            on_import_github=self._start_github_import,
+            on_import_local_folder=self._start_local_folder_import,
+            on_import_local_files=self._start_local_files_import,
+        )
+
+    def _start_github_import(self, url: str, custom_name: str) -> None:
+        try:
+            ref = parse_github_url(url)
+        except ValueError as exc:
+            messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+            return
+
+        bot_name = custom_name.strip() or ref.repo
+        bot_id, workspace_dir, venv_dir = self.store.allocate_bot_dirs(bot_name)
+        profile = BotProfile(
+            id=bot_id,
+            name=bot_name,
+            source_type="github",
+            source_location=ref.web_url,
+            workspace_dir=str(workspace_dir),
+            venv_dir=str(venv_dir),
+            branch=ref.branch or "",
+        )
+        self._register_and_setup_bot(
+            profile,
+            lambda log: import_from_github(url, workspace_dir, log=log),
+        )
+
+    def _start_local_folder_import(self, src_folder: Path, custom_name: str) -> None:
+        bot_name = custom_name.strip() or src_folder.name
+        bot_id, workspace_dir, venv_dir = self.store.allocate_bot_dirs(bot_name)
+        profile = BotProfile(
+            id=bot_id,
+            name=bot_name,
+            source_type="local",
+            source_location=str(src_folder),
+            workspace_dir=str(workspace_dir),
+            venv_dir=str(venv_dir),
+        )
+        self._register_and_setup_bot(
+            profile,
+            lambda log: import_local_folder(src_folder, workspace_dir, log=log),
+        )
+
+    def _start_local_files_import(self, files: List[Path], custom_name: str) -> None:
+        fallback_name = files[0].stem if len(files) == 1 else files[0].parent.name
+        bot_name = custom_name.strip() or fallback_name
+        bot_id, workspace_dir, venv_dir = self.store.allocate_bot_dirs(bot_name)
+        profile = BotProfile(
+            id=bot_id,
+            name=bot_name,
+            source_type="local",
+            source_location=", ".join(str(f) for f in files),
+            workspace_dir=str(workspace_dir),
+            venv_dir=str(venv_dir),
+        )
+        self._register_and_setup_bot(
+            profile,
+            lambda log: import_local_files(files, workspace_dir, log=log),
+        )
+
+    def _register_and_setup_bot(self, profile: BotProfile, import_fn) -> None:
+        self.store.upsert_bot(profile)
+        self.bots = self.store.load_bots()
+        self.active_bot_id = profile.id
+        self.settings.active_bot_id = profile.id
+        self.store.save_settings(self.settings)
+        self.busy_bots.add(profile.id)
+
+        self._refresh_sidebar()
+        self._render_main_view()
+
+        def _worker():
+            log = lambda line: self._on_bot_log_threadsafe(profile.id, line)
+            try:
+                log(f"[HL Bot Online] Importing '{profile.name}'...")
+                result = import_fn(log)
+                if hasattr(result, "branch") and result.branch:
+                    profile.branch = result.branch
+
+                workspace = Path(profile.workspace_dir)
+                venv_dir = Path(profile.venv_dir)
+
+                log("[HL Bot Online] Detecting entrypoint and settings...")
+                entry, _ = detect_entrypoints(workspace)
+                profile.entrypoint = entry
+                profile.env_vars = detect_bot_settings(workspace)
+                apply_bot_settings(workspace, profile.env_vars)
+
+                log("[HL Bot Online] Installing dependencies...")
+                plan = install_dependencies(workspace, venv_dir, log=log)
+                profile.runtime = plan.runtime
+                profile.detected_packages = plan.packages
+                profile.dependencies_installed = True
+
+                self.store.upsert_bot(profile)
+                log("[HL Bot Online] Setup complete! Review Configuration (.env) and click 'Start Bot'.")
+            except Exception as exc:  # noqa: BLE001
+                log(f"[HL Bot Online] Setup failed: {exc}")
+            finally:
+                self.root.after(0, lambda: self._finish_setup(profile.id))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_setup(self, bot_id: str) -> None:
+        self.busy_bots.discard(bot_id)
+        self.bots = self.store.load_bots()
+        self._refresh_sidebar()
+        if self.active_bot_id == bot_id:
+            self._render_main_view()
+
+    def _reinstall_deps(self, bot_id: str) -> None:
+        bot = self.store.get_bot(bot_id)
+        if not bot or bot_id in self.busy_bots:
+            return
+        self.busy_bots.add(bot_id)
+        self._refresh_sidebar()
+        self._update_control_buttons(bot_id)
+
+        def _worker():
+            log = lambda line: self._on_bot_log_threadsafe(bot_id, line)
+            try:
+                plan = install_dependencies(Path(bot.workspace_dir), Path(bot.venv_dir), log=log)
+                bot.runtime = plan.runtime
+                bot.detected_packages = plan.packages
+                bot.dependencies_installed = True
+                self.store.upsert_bot(bot)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[HL Bot Online] Dependency install failed: {exc}")
+            finally:
+                self.root.after(0, lambda: self._finish_setup(bot_id))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _pull_github_bot(self, bot_id: str) -> None:
+        bot = self.store.get_bot(bot_id)
+        if not bot or bot_id in self.busy_bots:
+            return
+        if self.process_manager.is_running(bot_id):
+            self.process_manager.stop_bot(bot_id)
+        self.busy_bots.add(bot_id)
+        self._refresh_sidebar()
+
+        def _worker():
+            log = lambda line: self._on_bot_log_threadsafe(bot_id, line)
+            try:
+                update_github_bot(bot.source_location, Path(bot.workspace_dir), log=log)
+                plan = install_dependencies(Path(bot.workspace_dir), Path(bot.venv_dir), log=log)
+                bot.detected_packages = plan.packages
+                self.store.upsert_bot(bot)
+                log("[HL Bot Online] Repository updated.")
+            except Exception as exc:  # noqa: BLE001
+                log(f"[HL Bot Online] Update failed: {exc}")
+            finally:
+                self.root.after(0, lambda: self._finish_setup(bot_id))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _delete_bot(self, bot_id: str) -> None:
+        bot = self.store.get_bot(bot_id)
+        if not bot:
+            return
+        if not messagebox.askyesno(
+            APP_NAME,
+            f"Delete bot '{bot.name}' and its local workspace/venv?",
+            parent=self.root,
+        ):
+            return
+        self.process_manager.stop_bot(bot_id)
+        bot_root = Path(bot.workspace_dir).parent
+        self.store.remove_bot(bot_id)
+        if bot_root.exists():
+            shutil.rmtree(bot_root, ignore_errors=True)
+        self.bots = self.store.load_bots()
+        self.active_bot_id = self.bots[0].id if self.bots else None
+        self.settings.active_bot_id = self.active_bot_id
+        self.store.save_settings(self.settings)
+        self._refresh_sidebar()
+        self._render_main_view()
+
+    # -------------------------------------------------------- Runner Controls
+    def start_bot(self, bot_id: str) -> None:
+        bot = self.store.get_bot(bot_id)
+        if not bot:
+            return
+        if bot_id in self.busy_bots:
+            messagebox.showinfo(APP_NAME, "Setup is still in progress for this bot.", parent=self.root)
+            return
+        if not bot.entrypoint:
+            messagebox.showwarning(
+                APP_NAME,
+                "No entrypoint script was detected. Please select one under Configuration (.env).",
+                parent=self.root,
+            )
+            return
+        try:
+            self.process_manager.start_bot(bot)
+        except Exception as exc:  # noqa: BLE001
+            self._on_bot_log_threadsafe(bot_id, f"[HL Bot Online] Failed to start: {exc}")
+            messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+
+    def stop_bot(self, bot_id: str) -> None:
+        threading.Thread(target=lambda: self.process_manager.stop_bot(bot_id), daemon=True).start()
+
+    def restart_bot(self, bot_id: str) -> None:
+        bot = self.store.get_bot(bot_id)
+        if bot:
+            threading.Thread(target=lambda: self.process_manager.restart_bot(bot), daemon=True).start()
+
+    def toggle_active_bot(self) -> None:
+        if not self.active_bot_id:
+            return
+        if self.process_manager.is_running(self.active_bot_id):
+            self.stop_bot(self.active_bot_id)
+        else:
+            self.start_bot(self.active_bot_id)
+
+    def restart_active_bot(self) -> None:
+        if self.active_bot_id:
+            self.restart_bot(self.active_bot_id)
+
+    def _autostart_bots(self) -> None:
+        for bot in self.bots:
+            if bot.auto_start and bot.entrypoint:
+                try:
+                    self.process_manager.start_bot(bot)
+                except Exception as exc:  # noqa: BLE001
+                    self._on_bot_log_threadsafe(bot.id, f"[HL Bot Online] Auto-start failed: {exc}")
+
+    # -------------------------------------------------------- Console & Status
+    def _on_bot_log_threadsafe(self, bot_id: str, line: str) -> None:
+        self.root.after(0, lambda: self._append_log_line(bot_id, line))
+
+    def _on_bot_state_threadsafe(self, bot_id: str, _state: str) -> None:
+        def _update():
+            self._refresh_sidebar()
+            if self.active_bot_id == bot_id:
+                self._update_control_buttons(bot_id)
+        self.root.after(0, _update)
+
+    def _append_log_line(self, bot_id: str, line: str) -> None:
+        buf = self.logs_by_bot.setdefault(bot_id, [])
+        buf.append(line)
+        if len(buf) > 2000:
+            del buf[: len(buf) - 2000]
+
+        if self.active_bot_id == bot_id and hasattr(self, "console_text") and self.console_text.winfo_exists():
+            self._insert_formatted_line(line)
+
+    def _insert_formatted_line(self, line: str) -> None:
+        tag = "normal"
+        lower = line.lower()
+        if line.startswith("[HL Bot Online]"):
+            tag = "system"
+        if "error" in lower or "traceback" in lower or "exception" in lower or "failed" in lower:
+            tag = "error"
+
+        self.console_text.configure(state="normal")
+        self.console_text.insert("end", line + "\n", tag)
+        self.console_text.see("end")
+        self.console_text.configure(state="disabled")
+
+    def _populate_console(self, bot_id: str) -> None:
+        if not hasattr(self, "console_text") or not self.console_text.winfo_exists():
+            return
+        self.console_text.configure(state="normal")
+        self.console_text.delete("1.0", "end")
+        self.console_text.configure(state="disabled")
+        for line in self.logs_by_bot.get(bot_id, []):
+            self._insert_formatted_line(line)
+
+    def _clear_bot_logs(self, bot_id: str) -> None:
+        self.logs_by_bot[bot_id] = []
+        self._populate_console(bot_id)
+
+    def _open_bot_folder(self, bot: BotProfile) -> None:
+        p = Path(bot.workspace_dir)
+        if p.exists():
+            os.startfile(str(p))
+
+    def _update_control_buttons(self, bot_id: str) -> None:
+        if not hasattr(self, "start_btn") or not self.start_btn.winfo_exists():
+            return
+        running = self.process_manager.is_running(bot_id)
+        busy = bot_id in self.busy_bots
+        self.start_btn.configure(state="disabled" if (running or busy) else "normal")
+        self.stop_btn.configure(state="normal" if running else "disabled")
+        self.restart_btn.configure(state="normal" if (running and not busy) else "disabled")
+        self._refresh_status_label(bot_id)
+
+    def _refresh_status_label(self, bot_id: str) -> None:
+        if not hasattr(self, "status_detail_var"):
+            return
+        bot = self.store.get_bot(bot_id)
+        if not bot:
+            return
+        if bot_id in self.busy_bots:
+            self.status_detail_var.set("Setting up dependencies and configuration...")
+            return
+        st = self.process_manager.get_status(bot_id)
+        if st.state == "running":
+            uptime = int(time.time() - (st.started_at or time.time()))
+            mins, secs = divmod(uptime, 60)
+            hrs, mins = divmod(mins, 60)
+            usage = self.process_manager.get_resource_usage(bot_id)
+            usage_str = f" · {usage[1]:.1f} MB RAM" if usage else ""
+            self.status_detail_var.set(
+                f"Running · PID {st.pid} · Uptime {hrs:02d}:{mins:02d}:{secs:02d}{usage_str}"
+            )
+        elif st.state == "restarting":
+            self.status_detail_var.set(f"Crashed — auto-restarting (attempt {st.restart_count})...")
+        elif st.state == "error":
+            self.status_detail_var.set(f"Exited with error code {st.last_exit_code}")
+        else:
+            entry_info = bot.entrypoint or "no entrypoint"
+            self.status_detail_var.set(f"Stopped · Entrypoint: {entry_info}")
+
+    def _tick_status(self) -> None:
+        if self._exiting:
+            return
+        if self.active_bot_id:
+            self._refresh_status_label(self.active_bot_id)
+        self.root.after(2000, self._tick_status)
+
+    # -------------------------------------------------------- Settings / Updates / Uninstall
+    def open_settings_dialog(self) -> None:
+        AppSettingsDialog(
+            self.root,
+            self.settings,
+            on_save=self._on_settings_saved,
+            on_uninstall_requested=self.open_uninstall_dialog,
+        )
+
+    def _on_settings_saved(self, new_settings: AppSettings) -> None:
+        self.settings = new_settings
+        self.store.save_settings(new_settings)
+
+    def check_updates(self, silent: bool = False) -> None:
+        def _worker():
+            result = check_for_updates(APP_VERSION)
+            self.root.after(0, lambda: self._handle_update_result(result, silent=silent))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _handle_update_result(self, result: UpdateCheckResult, silent: bool) -> None:
+        self.latest_update = result
+        if result.status == "update_available":
+            self.update_banner_label.configure(
+                text=f"Update available: {result.latest_version} (current v{result.current_version})"
+            )
+            self.update_banner.pack(fill="x", pady=(0, 12), before=self.content_holder)
+            if not silent:
+                UpdateDialog(self.root, result)
+        elif not silent:
+            UpdateDialog(self.root, result)
+
+    def _open_latest_update_dialog(self) -> None:
+        if self.latest_update:
+            UpdateDialog(self.root, self.latest_update)
+
+    def open_uninstall_dialog(self) -> None:
+        self.show_window()
+        UninstallDialog(self.root, on_confirm=self._execute_uninstall)
+
+    def _execute_uninstall(self, remove_app_files: bool) -> None:
+        self._exiting = True
+        self.tray.stop()
+        report = perform_uninstall(
+            process_manager=self.process_manager,
+            data_dir=self.store.data_dir,
+            remove_app_files=remove_app_files,
+        )
+        msg = (
+            f"{APP_NAME} has been uninstalled.\n\n"
+            f"Stopped bots: {report.stopped_bots}\n"
+            f"Startup entry removed: {'Yes' if report.startup_removed else 'No'}\n"
+            f"Shortcuts removed: {len(report.shortcuts_removed)}\n"
+            f"Data directory removed: {report.data_dir_removed or 'None'}"
+        )
+        if report.install_dir_scheduled_removal:
+            msg += f"\nApplication folder queued for removal:\n{report.install_dir_scheduled_removal}"
+        if report.errors:
+            msg += "\n\nWarnings:\n" + "\n".join(report.errors)
+        messagebox.showinfo(APP_NAME, msg, parent=self.root)
+        self.root.destroy()
+
+    # -------------------------------------------------------- Window & Tray Lifecycle
+    def _on_window_close(self) -> None:
+        if self.settings.minimize_to_tray:
+            self.hide_to_tray()
+        else:
+            self.exit_application()
+
+    def hide_to_tray(self) -> None:
+        self.root.withdraw()
+        if not self._tray_notified:
+            self._tray_notified = True
+            self.tray.notify(APP_NAME, "Running in the background. Click the tray icon to reopen.")
+
+    def show_window(self) -> None:
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.focus_force()
+
+    def exit_application(self) -> None:
+        self._exiting = True
+        self.process_manager.stop_all()
+        self.tray.stop()
+        self.root.destroy()
+
+    def run(self) -> None:
+        self.root.mainloop()
