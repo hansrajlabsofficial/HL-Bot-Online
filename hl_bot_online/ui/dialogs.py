@@ -17,6 +17,7 @@ from hl_bot_online.backgrounds import (
     upload_background_file,
 )
 from hl_bot_online.config import AppSettings
+from hl_bot_online.reporter import send_problem_report
 from hl_bot_online.startup import create_shortcut, get_shortcut_paths, is_startup_enabled, set_startup_enabled
 from hl_bot_online.ui.theme import BACKGROUND_PRESETS, COLORS, FONTS, make_button
 from hl_bot_online.updater import (
@@ -759,3 +760,149 @@ class UninstallDialog(tk.Toplevel):
         remove_files = self.remove_files_var.get()
         self.destroy()
         self.on_confirm(remove_files)
+
+
+class ReportProblemDialog(tk.Toplevel):
+    """User-initiated dialog to report a problem to HL Bot Online Discord support."""
+
+    def __init__(self, parent: tk.Misc, log_excerpt: str = "") -> None:
+        super().__init__(parent)
+        self.title(f"Report a Problem — {APP_NAME}")
+        self.configure(bg=COLORS["bg_root"])
+        self.geometry("500x430")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self._log_excerpt = log_excerpt
+
+        frame = tk.Frame(self, bg=COLORS["bg_root"], padx=20, pady=18)
+        frame.pack(fill="both", expand=True)
+
+        tk.Label(
+            frame,
+            text="Report a Problem",
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_primary"],
+            font=FONTS["title"],
+        ).pack(anchor="w")
+        tk.Label(
+            frame,
+            text="Send your username and problem description directly to the support Discord.",
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_secondary"],
+            font=FONTS["small"],
+        ).pack(anchor="w", pady=(2, 12))
+
+        tk.Label(
+            frame,
+            text="Client Username (e.g. Discord username)",
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_primary"],
+            font=FONTS["body_bold"],
+        ).pack(anchor="w", pady=(0, 4))
+        self.username_var = tk.StringVar()
+        user_entry = tk.Entry(
+            frame,
+            textvariable=self.username_var,
+            bg=COLORS["bg_input"],
+            fg=COLORS["text_primary"],
+            insertbackground=COLORS["text_primary"],
+            relief="flat",
+            font=FONTS["body"],
+        )
+        user_entry.pack(fill="x", ipady=6, pady=(0, 10))
+        user_entry.focus_set()
+
+        tk.Label(
+            frame,
+            text="Client Problem",
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_primary"],
+            font=FONTS["body_bold"],
+        ).pack(anchor="w", pady=(0, 4))
+        self.problem_text = tk.Text(
+            frame,
+            bg=COLORS["bg_input"],
+            fg=COLORS["text_primary"],
+            insertbackground=COLORS["text_primary"],
+            relief="flat",
+            font=FONTS["body"],
+            wrap="word",
+            height=7,
+            padx=10,
+            pady=8,
+        )
+        self.problem_text.pack(fill="both", expand=True)
+
+        self.include_logs_var = tk.BooleanVar(value=bool(log_excerpt.strip()))
+        tk.Checkbutton(
+            frame,
+            text="Include recent app/bot console log excerpt (last 20 lines)",
+            variable=self.include_logs_var,
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_secondary"],
+            selectcolor=COLORS["bg_input"],
+            activebackground=COLORS["bg_root"],
+            activeforeground=COLORS["text_primary"],
+            font=FONTS["small"],
+        ).pack(anchor="w", pady=(8, 4))
+
+        self.status_var = tk.StringVar(value="")
+        tk.Label(
+            frame,
+            textvariable=self.status_var,
+            bg=COLORS["bg_root"],
+            fg=COLORS["info"],
+            font=FONTS["small"],
+        ).pack(anchor="w")
+
+        btn_row = tk.Frame(frame, bg=COLORS["bg_root"])
+        btn_row.pack(fill="x", pady=(10, 0))
+        make_button(btn_row, "Cancel", self.destroy, kind="secondary").pack(side="right", padx=(8, 0))
+        self.send_btn = make_button(btn_row, "Send Report", self._submit, kind="primary")
+        self.send_btn.pack(side="right")
+
+        self.update_idletasks()
+        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(px, 20)}+{max(py, 20)}")
+
+    def _submit(self) -> None:
+        import threading
+
+        username = self.username_var.get().strip()
+        problem = self.problem_text.get("1.0", "end").strip()
+        if not problem:
+            messagebox.showwarning(APP_NAME, "Please describe the problem first.", parent=self)
+            return
+
+        logs = self._log_excerpt if self.include_logs_var.get() else ""
+        self.send_btn.configure(state="disabled")
+        self.status_var.set("Sending report to Discord...")
+
+        def _worker() -> None:
+            try:
+                send_problem_report(username=username, problem=problem, log_excerpt=logs)
+
+                def _ok() -> None:
+                    if not self.winfo_exists():
+                        return
+                    messagebox.showinfo(
+                        APP_NAME,
+                        "Thank you! Your problem report has been sent.",
+                        parent=self,
+                    )
+                    self.destroy()
+
+                self.after(0, _ok)
+            except Exception as exc:  # noqa: BLE001
+                def _err() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self.send_btn.configure(state="normal")
+                    self.status_var.set("")
+                    messagebox.showerror(APP_NAME, str(exc), parent=self)
+
+                self.after(0, _err)
+
+        threading.Thread(target=_worker, daemon=True).start()

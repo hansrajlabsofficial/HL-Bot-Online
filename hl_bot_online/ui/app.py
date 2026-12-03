@@ -44,6 +44,7 @@ from hl_bot_online.ui.dialogs import (
     AppSettingsDialog,
     BackgroundSelectorDialog,
     ImportBotDialog,
+    ReportProblemDialog,
     UninstallDialog,
     UpdateDialog,
 )
@@ -295,7 +296,12 @@ class HLBotOnlineApp:
         sidebar_footer.pack(fill="x", side="bottom", padx=12, pady=(0, 12))
         make_button(sidebar_footer, "Select Background", self.open_background_dialog, kind="secondary").pack(fill="x", pady=3)
         make_button(sidebar_footer, "App Settings", self.open_settings_dialog, kind="secondary").pack(fill="x", pady=3)
-        make_button(sidebar_footer, "Check Updates", lambda: self.check_updates(silent=False), kind="secondary").pack(fill="x", pady=3)
+
+        util_row = tk.Frame(sidebar_footer, bg=COLORS["bg_card"])
+        util_row.pack(fill="x", pady=3)
+        make_button(util_row, "Updates", lambda: self.check_updates(silent=False), kind="secondary").pack(side="left", fill="x", expand=True, padx=(0, 3))
+        make_button(util_row, "Report Bug", self.open_report_dialog, kind="secondary").pack(side="left", fill="x", expand=True, padx=(3, 0))
+
         make_button(sidebar_footer, "Minimize to Tray", self.hide_to_tray, kind="secondary").pack(fill="x", pady=3)
 
         social_row = tk.Frame(sidebar_footer, bg=COLORS["bg_card"])
@@ -1585,6 +1591,12 @@ class HLBotOnlineApp:
     def _open_latest_update_dialog(self) -> None:
         if self.latest_update:
             UpdateDialog(self.root, self.latest_update)
+
+    def open_report_dialog(self) -> None:
+        excerpt = ""
+        if self.active_bot_id and self.active_bot_id in self.logs_by_bot:
+            excerpt = "\n".join(self.logs_by_bot[self.active_bot_id][-20:])
+        ReportProblemDialog(self.root, log_excerpt=excerpt)
 
     def open_uninstall_dialog(self) -> None:
         self.show_window()

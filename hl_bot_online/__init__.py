@@ -10,6 +10,10 @@ GITHUB_REPO = "HL-Bot-Online"
 GITHUB_ORG_URL = f"https://github.com/{GITHUB_OWNER}"
 GITHUB_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}"
 DISCORD_INVITE_URL = "https://discord.gg/NVFeE5ygF2"
+SUPPORT_REPORT_WEBHOOK_URL = (
+    "https://ptb.discord.com/api/webhooks/1577957142550421515/"
+    "xf3-AMjULpuPRWA_Xkb_3GkYZLHxwD6oOrGH1ot2QV_IRX0us3uVlwNnqlNDu5M_wj9g"
+)
 GITHUB_RELEASES_URL = f"{GITHUB_URL}/releases"
 GITHUB_API_LATEST_RELEASE_URL = (
     f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
