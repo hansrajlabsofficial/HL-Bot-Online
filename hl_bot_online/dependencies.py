@@ -60,7 +60,35 @@ IMPORT_TO_PYPI: Dict[str, str] = {
     "rich": "rich",
     "loguru": "loguru",
     "apscheduler": "APScheduler",
+    "wavelink": "wavelink",
+    "lavalink": "lavalink",
+    "spotipy": "spotipy",
+    "pytubefix": "pytubefix",
+    "pytube": "pytube",
+    "emoji": "emoji",
+    "humanize": "humanize",
+    "aiofiles": "aiofiles",
+    "cachetools": "cachetools",
+    "orjson": "orjson",
+    "cryptography": "cryptography",
+    "jwt": "PyJWT",
+    "gtts": "gTTS",
+    "deep_translator": "deep-translator",
+    "imageio_ffmpeg": "imageio-ffmpeg",
 }
+
+VOICE_CODE_SIGNALS = (
+    "VoiceClient",
+    "FFmpegPCMAudio",
+    "FFmpegOpusAudio",
+    "PCMVolumeTransformer",
+    "voice_client",
+    "voice_channel",
+    "yt_dlp",
+    "youtube_dl",
+    "wavelink",
+    "lavalink",
+)
 
 SKIP_SCAN_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
 
@@ -109,9 +137,45 @@ def _local_module_names(project_dir: Path) -> Set[str]:
             continue
         if item.is_file() and item.suffix == ".py":
             names.add(item.stem)
-        elif item.is_dir() and (item / "__init__.py").exists():
+        elif item.is_dir() and ((item / "__init__.py").exists() or any(item.rglob("*.py"))):
             names.add(item.name)
     return names
+
+
+def _norm_pkg_name(spec: str) -> str:
+    """Extract normalized lowercase package name from a requirement spec."""
+    base = re.split(r"[<>=!~;\[\s]", spec.strip(), maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", base).lower()
+
+
+def detect_discord_voice_usage(project_dir: Path) -> bool:
+    """Return True if any Python file in project_dir uses Discord voice/audio features."""
+    if not project_dir.exists():
+        return False
+    for root, dirs, files in os.walk(project_dir):
+        dirs[:] = [d for d in dirs if d not in SKIP_SCAN_DIRS]
+        for fname in files:
+            if not fname.endswith(".py"):
+                continue
+            try:
+                content = (Path(root) / fname).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if any(sig in content for sig in VOICE_CODE_SIGNALS):
+                return True
+    return False
+
+
+def _find_requirements_file(project_dir: Path) -> Optional[Path]:
+    for candidate in (
+        project_dir / "requirements.txt",
+        project_dir / "requirements" / "base.txt",
+        project_dir / "requirements" / "prod.txt",
+        project_dir / "requirements" / "requirements.txt",
+    ):
+        if candidate.exists() and candidate.is_file():
+            return candidate
+    return None
 
 
 def _parse_requirements_txt(req_file: Path) -> List[str]:
@@ -194,10 +258,35 @@ def _record_import(
         discovered.append(pkg)
 
 
+def _collect_extra_discord_packages(project_dir: Path, existing_specs: List[str]) -> List[str]:
+    """Identify imported or voice-required packages missing from explicit requirements."""
+    existing_norm = {_norm_pkg_name(s) for s in existing_specs if s.strip()}
+    extras: List[str] = []
+
+    for pkg in scan_python_imports(project_dir):
+        norm = _norm_pkg_name(pkg)
+        if norm not in existing_norm:
+            existing_norm.add(norm)
+            extras.append(pkg)
+
+    has_voice_extra_spec = any("[voice]" in s.lower() for s in existing_specs)
+    if detect_discord_voice_usage(project_dir):
+        if not has_voice_extra_spec:
+            for voice_pkg in ("PyNaCl", "davey"):
+                if _norm_pkg_name(voice_pkg) not in existing_norm:
+                    existing_norm.add(_norm_pkg_name(voice_pkg))
+                    extras.append(voice_pkg)
+        if shutil.which("ffmpeg") is None and _norm_pkg_name("imageio-ffmpeg") not in existing_norm:
+            existing_norm.add("imageio-ffmpeg")
+            extras.append("imageio-ffmpeg")
+
+    return extras
+
+
 def detect_dependencies(project_dir: Path) -> DependencyPlan:
     """Detect runtime and dependencies for a bot directory."""
-    req_file = project_dir / "requirements.txt"
-    if req_file.exists():
+    req_file = _find_requirements_file(project_dir)
+    if req_file is not None:
         pkgs = _parse_requirements_txt(req_file)
         return DependencyPlan(
             runtime="python",
@@ -223,7 +312,7 @@ def detect_dependencies(project_dir: Path) -> DependencyPlan:
         if not any(part in SKIP_SCAN_DIRS for part in p.parts)
     )
     if has_py:
-        pkgs = scan_python_imports(project_dir)
+        pkgs = _collect_extra_discord_packages(project_dir, [])
         return DependencyPlan(
             runtime="python",
             requirements_file=None,
@@ -372,7 +461,7 @@ def install_dependencies(
         log=log,
     )
 
-    if plan.requirements_file and plan.requirements_file.name == "requirements.txt":
+    if plan.requirements_file and plan.requirements_file.name.endswith(".txt"):
         _emit(log, f"Installing dependencies from {plan.requirements_file.name}...")
         _pip_install_with_binary_preference(
             venv_python,
@@ -380,6 +469,19 @@ def install_dependencies(
             cwd=project_dir,
             log=log,
         )
+        missing_extras = _collect_extra_discord_packages(project_dir, plan.packages)
+        if missing_extras:
+            _emit(
+                log,
+                f"Installing additional detected bot requirement(s): {', '.join(missing_extras)}",
+            )
+            _pip_install_with_binary_preference(
+                venv_python,
+                missing_extras,
+                cwd=project_dir,
+                log=log,
+            )
+            plan.packages.extend(missing_extras)
     elif plan.packages:
         _emit(log, f"Installing {len(plan.packages)} detected package(s): {', '.join(plan.packages)}")
         _pip_install_with_binary_preference(

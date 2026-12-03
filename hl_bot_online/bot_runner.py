@@ -152,6 +152,23 @@ class BotProcessManager:
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
 
+        # Expose bundled imageio-ffmpeg binary on PATH if system ffmpeg is missing
+        if shutil.which("ffmpeg") is None:
+            venv_dir = Path(profile.venv_dir)
+            ffmpeg_bins = venv_dir / "Lib" / "site-packages" / "imageio_ffmpeg" / "binaries"
+            if ffmpeg_bins.exists():
+                scripts_dir = venv_dir / "Scripts"
+                ffmpeg_alias = scripts_dir / "ffmpeg.exe"
+                if not ffmpeg_alias.exists():
+                    for candidate in ffmpeg_bins.glob("ffmpeg*.exe"):
+                        try:
+                            scripts_dir.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(candidate, ffmpeg_alias)
+                        except OSError:
+                            pass
+                        break
+                env["PATH"] = f"{scripts_dir}{os.pathsep}{ffmpeg_bins}{os.pathsep}{env.get('PATH', '')}"
+
         workspace = Path(profile.workspace_dir)
         env_file = workspace / ".env"
         if env_file.exists():

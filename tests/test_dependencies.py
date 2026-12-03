@@ -8,8 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from hl_bot_online.dependencies import (
+    _collect_extra_discord_packages,
     _pip_install_with_binary_preference,
     detect_dependencies,
+    detect_discord_voice_usage,
     scan_python_imports,
 )
 
@@ -78,6 +80,29 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("--prefer-binary", calls[0])
         self.assertIn("--only-binary=:all:", calls[1])
+
+    def test_detect_voice_and_supplement_missing_requirements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            (proj / "cogs").mkdir()
+            (proj / "cogs" / "music.py").write_text(
+                "import discord\nfrom discord import FFmpegPCMAudio\nimport yt_dlp\n",
+                encoding="utf-8",
+            )
+            (proj / "bot.py").write_text(
+                "from cogs.music import *\nfrom dotenv import load_dotenv\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(detect_discord_voice_usage(proj))
+            with patch("shutil.which", return_value=None):
+                extras = _collect_extra_discord_packages(proj, ["discord.py>=2.5.0"])
+
+            self.assertNotIn("cogs", extras)
+            self.assertIn("yt-dlp", extras)
+            self.assertIn("python-dotenv", extras)
+            self.assertIn("PyNaCl", extras)
+            self.assertIn("davey", extras)
+            self.assertIn("imageio-ffmpeg", extras)
 
 
 if __name__ == "__main__":

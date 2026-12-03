@@ -24,7 +24,7 @@ from hl_bot_online import (
 from hl_bot_online.backgrounds import resolve_background_path
 from hl_bot_online.bot_runner import BotProcessManager
 from hl_bot_online.config import AppSettings, BotProfile, ConfigStore
-from hl_bot_online.dependencies import detect_dependencies, install_dependencies
+from hl_bot_online.dependencies import detect_dependencies, get_venv_python, install_dependencies
 from hl_bot_online.importer import (
     import_from_github,
     import_local_files,
@@ -217,9 +217,12 @@ class HLBotOnlineApp:
         # First-launch Discord invite auto-open
         self.root.after(400, self._handle_first_launch)
 
+        # Automatically install any pending bot requirements on launch
+        self.root.after(550, self._auto_install_pending_bots)
+
         # Auto-start flagged bots
         if self.settings.auto_start_bots:
-            self.root.after(500, self._autostart_bots)
+            self.root.after(750, self._autostart_bots)
 
         # Background GitHub Releases update check
         if self.settings.check_updates_on_startup:
@@ -987,6 +990,24 @@ class HLBotOnlineApp:
         if self.active_bot_id == bot_id:
             self._render_main_view()
 
+    def _auto_install_pending_bots(self) -> None:
+        """Automatically install dependencies for any bot whose setup is incomplete."""
+        for bot in list(self.bots):
+            if bot.id in self.busy_bots:
+                continue
+            workspace = Path(bot.workspace_dir)
+            if not workspace.exists():
+                continue
+            needs_install = not bot.dependencies_installed
+            if bot.runtime == "python" and not get_venv_python(Path(bot.venv_dir)).exists():
+                needs_install = True
+            if needs_install:
+                self._on_bot_log_threadsafe(
+                    bot.id,
+                    "[HL Bot Online] Pending Discord bot requirements detected; installing automatically...",
+                )
+                self._reinstall_deps(bot.id)
+
     def _reinstall_deps(self, bot_id: str) -> None:
         bot = self.store.get_bot(bot_id)
         if not bot or bot_id in self.busy_bots:
@@ -1003,6 +1024,8 @@ class HLBotOnlineApp:
                 bot.detected_packages = plan.packages
                 bot.dependencies_installed = True
                 self.store.upsert_bot(bot)
+                if self.settings.auto_start_bots and bot.auto_start and bot.entrypoint:
+                    self.root.after(100, lambda: self.start_bot(bot.id))
             except Exception as exc:  # noqa: BLE001
                 log(f"[HL Bot Online] Dependency install failed: {exc}")
             finally:
@@ -1099,7 +1122,7 @@ class HLBotOnlineApp:
 
     def _autostart_bots(self) -> None:
         for bot in self.bots:
-            if bot.auto_start and bot.entrypoint:
+            if bot.auto_start and bot.entrypoint and bot.dependencies_installed and bot.id not in self.busy_bots:
                 try:
                     self.process_manager.start_bot(bot)
                 except Exception as exc:  # noqa: BLE001
