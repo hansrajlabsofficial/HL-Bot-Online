@@ -94,6 +94,10 @@ class BotProcessManager:
         with self._lock:
             return [bid for bid, proc in self._processes.items() if proc.poll() is None]
 
+    def running_pids(self) -> list[int]:
+        with self._lock:
+            return [proc.pid for proc in self._processes.values() if proc.poll() is None]
+
     def get_resource_usage(self, bot_id: str) -> Optional[tuple[float, float]]:
         """Return (cpu_percent, memory_mb) if psutil is available and bot is running."""
         with self._lock:

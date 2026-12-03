@@ -180,7 +180,10 @@ class HLBotOnlineApp:
             on_output=self._on_shell_output_threadsafe,
             on_done=self._on_shell_done_threadsafe,
         )
-        self.resource_monitor = SystemResourceMonitor()
+        self.resource_monitor = SystemResourceMonitor(
+            data_dir=self.store.data_dir,
+            extra_pids_provider=self.process_manager.running_pids,
+        )
         self.latest_metrics = SystemMetrics()
         self._cpu_history: List[float] = []
         self._ram_history: List[float] = []
@@ -209,7 +212,7 @@ class HLBotOnlineApp:
         # Periodic status/uptime refresh, live resource monitor & smooth UI animations
         self._status_after_id = self.root.after(2000, self._tick_status)
         self._anim_after_id = self.root.after(70, self._tick_animations)
-        self._metrics_after_id = self.root.after(450, self._poll_system_metrics)
+        self._metrics_after_id = self.root.after(150, self._poll_system_metrics)
 
         # First-launch Discord invite auto-open
         self.root.after(400, self._handle_first_launch)
@@ -340,7 +343,7 @@ class HLBotOnlineApp:
         metrics_strip.grid(row=4, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 8))
         tk.Label(
             metrics_strip,
-            text="● LIVE SYSTEM",
+            text="● APP MONITOR",
             bg=COLORS["bg_card"],
             fg=COLORS["success_text"],
             font=FONTS["small_bold"],
@@ -1202,14 +1205,14 @@ class HLBotOnlineApp:
         self._monitor_bars.clear()
         tk.Label(
             parent,
-            text="Live System Resource Usage (Local)",
+            text="Application Resource Usage (HL Bot Online + Managed Bots)",
             bg=COLORS["bg_card"],
             fg=COLORS["text_primary"],
             font=FONTS["subtitle"],
         ).pack(anchor="w")
         tk.Label(
             parent,
-            text="Automatically refreshes CPU, RAM, GPU, Disk, and Network bandwidth every 1.5s.",
+            text="Counts only HL Bot Online and its running bot subprocesses (CPU, RAM, GPU, Disk, Network).",
             bg=COLORS["bg_card"],
             fg=COLORS["text_secondary"],
             font=FONTS["small"],
@@ -1221,10 +1224,10 @@ class HLBotOnlineApp:
         grid_box.grid_columnconfigure(1, weight=1)
 
         cards = [
-            ("cpu", "CPU Usage", COLORS["info"], 0, 0),
-            ("ram", "RAM Memory", COLORS["accent"], 0, 1),
-            ("gpu", "GPU Usage", COLORS["success_text"], 1, 0),
-            ("disk", "Disk Usage", COLORS["warning"], 1, 1),
+            ("cpu", "App CPU Usage", COLORS["info"], 0, 0),
+            ("ram", "App RAM Usage", COLORS["accent"], 0, 1),
+            ("gpu", "App GPU Usage", COLORS["success_text"], 1, 0),
+            ("disk", "App Disk Footprint", COLORS["warning"], 1, 1),
         ]
         for key, title, bar_color, r, c in cards:
             card = tk.Frame(grid_box, bg=COLORS["bg_card_alt"], padx=12, pady=10)
@@ -1242,8 +1245,8 @@ class HLBotOnlineApp:
         # Network Card
         net_card = tk.Frame(parent, bg=COLORS["bg_card_alt"], padx=14, pady=10)
         net_card.pack(fill="x", padx=5, pady=(6, 10))
-        tk.Label(net_card, text="Network Bandwidth", bg=COLORS["bg_card_alt"], fg=COLORS["text_primary"], font=FONTS["small_bold"]).pack(side="left")
-        self.net_detail_var = tk.StringVar(value="↓ 0.0 KB/s   ↑ 0.0 KB/s")
+        tk.Label(net_card, text="App Network & Disk I/O", bg=COLORS["bg_card_alt"], fg=COLORS["text_primary"], font=FONTS["small_bold"]).pack(side="left")
+        self.net_detail_var = tk.StringVar(value="0 sockets · ↓ 0.0 KB/s ↑ 0.0 KB/s · Disk I/O 0.0 KB/s")
         tk.Label(net_card, textvariable=self.net_detail_var, bg=COLORS["bg_card_alt"], fg=COLORS["info"], font=FONTS["mono"]).pack(side="right")
 
         # Live Sparkline Canvas
@@ -1260,9 +1263,12 @@ class HLBotOnlineApp:
 
             def _worker() -> None:
                 try:
-                    metrics = self.resource_monitor.sample(include_gpu=True)
+                    fast_metrics = self.resource_monitor.sample(include_gpu=False)
                     if not self._exiting and self.root.winfo_exists():
-                        self.root.after(0, lambda m=metrics: self._apply_system_metrics(m))
+                        self.root.after(0, lambda m=fast_metrics: self._apply_system_metrics(m))
+                    full_metrics = self.resource_monitor.sample(include_gpu=True)
+                    if not self._exiting and self.root.winfo_exists():
+                        self.root.after(0, lambda m=full_metrics: self._apply_system_metrics(m))
                 finally:
                     self._monitor_sampling = False
 
@@ -1279,23 +1285,26 @@ class HLBotOnlineApp:
         if len(self._ram_history) > 60:
             self._ram_history = self._ram_history[-60:]
 
-        gpu_str = f"{m.gpu_percent:.0f}%" if m.gpu_percent is not None else "N/A"
+        gpu_str = f"{m.gpu_percent:.1f}%" if m.gpu_percent is not None else "0.0%"
         self.live_metrics_var.set(
-            f"CPU {m.cpu_percent:.0f}%  |  RAM {m.ram_percent:.0f}% ({m.ram_used_gb:.1f}/{m.ram_total_gb:.1f} GB)  |  "
-            f"GPU {gpu_str}  |  Disk {m.disk_percent:.0f}%  |  ↓ {m.net_down_kbps:.1f} KB/s  ↑ {m.net_up_kbps:.1f} KB/s"
+            f"Procs {m.process_count}  |  CPU {m.cpu_percent:.1f}%  |  RAM {m.ram_mb:.1f} MB ({m.ram_percent:.1f}%)  |  "
+            f"GPU {gpu_str}  |  Disk {m.disk_used_mb:.1f} MB (I/O {m.disk_io_kbps:.1f} KB/s)  |  "
+            f"Net {m.net_sockets} sock · ↓ {m.net_down_kbps:.1f} ↑ {m.net_up_kbps:.1f} KB/s"
         )
         self._render_monitor_widgets()
 
     def _render_monitor_widgets(self) -> None:
         m = self.latest_metrics
         if hasattr(self, "net_detail_var"):
-            self.net_detail_var.set(f"↓ {m.net_down_kbps:.1f} KB/s   ↑ {m.net_up_kbps:.1f} KB/s")
+            self.net_detail_var.set(
+                f"{m.net_sockets} socket(s) · ↓ {m.net_down_kbps:.1f} KB/s  ↑ {m.net_up_kbps:.1f} KB/s · Disk I/O {m.disk_io_kbps:.1f} KB/s"
+            )
 
         values = {
-            "cpu": (m.cpu_percent, f"{m.cpu_percent:.1f}%"),
-            "ram": (m.ram_percent, f"{m.ram_used_gb:.1f} / {m.ram_total_gb:.1f} GB ({m.ram_percent:.0f}%)"),
-            "gpu": (m.gpu_percent or 0.0, f"{m.gpu_percent:.1f}% ({m.gpu_name[:18]})" if m.gpu_percent is not None else "N/A"),
-            "disk": (m.disk_percent, f"{m.disk_used_gb:.0f} / {m.disk_total_gb:.0f} GB ({m.disk_percent:.0f}%)"),
+            "cpu": (m.cpu_percent, f"{m.cpu_percent:.1f}% ({m.process_count} proc)"),
+            "ram": (m.ram_percent, f"{m.ram_mb:.1f} MB ({m.ram_percent:.1f}%)"),
+            "gpu": (m.gpu_percent or 0.0, f"{m.gpu_percent:.1f}%" if m.gpu_percent is not None else "0.0%"),
+            "disk": (min(100.0, m.disk_percent * 10.0) if m.disk_used_mb > 0 else 0.0, f"{m.disk_used_mb:.1f} MB ({m.disk_io_kbps:.1f} KB/s I/O)"),
         }
         for key, (canvas, var, color) in list(self._monitor_bars.items()):
             if not canvas.winfo_exists():
