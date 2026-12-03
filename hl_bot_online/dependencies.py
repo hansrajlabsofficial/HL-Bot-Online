@@ -268,7 +268,7 @@ def _run_streaming(
     cmd: List[str],
     cwd: Path,
     log: Optional[LogCallback] = None,
-) -> int:
+) -> tuple[int, str]:
     _emit(log, f"> {' '.join(cmd)}")
     proc = subprocess.Popen(
         cmd,
@@ -280,12 +280,58 @@ def _run_streaming(
         errors="replace",
         creationflags=_subprocess_flags(),
     )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        cleaned = line.rstrip("\r\n")
-        if cleaned:
-            _emit(log, cleaned)
-    return proc.wait()
+    captured: List[str] = []
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            cleaned = line.rstrip("\r\n")
+            if cleaned:
+                captured.append(cleaned)
+                _emit(log, cleaned)
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    return proc.wait(), "\n".join(captured)
+
+
+def _pip_install_with_binary_preference(
+    venv_python: Path,
+    install_args: List[str],
+    cwd: Path,
+    log: Optional[LogCallback] = None,
+) -> None:
+    """Install packages preferring prebuilt wheels to avoid MSVC/Rust build failures."""
+    rc, output = _run_streaming(
+        [str(venv_python), "-m", "pip", "install", "--prefer-binary", *install_args],
+        cwd=cwd,
+        log=log,
+    )
+    if rc == 0:
+        return
+
+    lower_out = output.lower()
+    build_failure = any(
+        sig in lower_out
+        for sig in ("failed building wheel", "link.exe", "microsoft visual c++", "maturin failed")
+    )
+    if build_failure:
+        _emit(log, "[HL Bot Online] Build toolchain missing; retrying with prebuilt binary wheels (--only-binary=:all:)...")
+        rc2, output2 = _run_streaming(
+            [str(venv_python), "-m", "pip", "install", "--only-binary=:all:", *install_args],
+            cwd=cwd,
+            log=log,
+        )
+        if rc2 == 0:
+            return
+        raise RuntimeError(
+            f"pip install failed (exit code {rc2}). Some packages require Microsoft C++ Build Tools "
+            "(https://visualstudio.microsoft.com/visual-cpp-build-tools/)."
+        )
+
+    raise RuntimeError(f"pip install failed with exit code {rc}.")
 
 
 def install_dependencies(
@@ -301,7 +347,7 @@ def install_dependencies(
         if not npm:
             raise RuntimeError("Node.js project detected, but 'npm' was not found on PATH.")
         _emit(log, "Detected Node.js bot (package.json). Running npm install...")
-        rc = _run_streaming([npm, "install"], cwd=project_dir, log=log)
+        rc, _ = _run_streaming([npm, "install"], cwd=project_dir, log=log)
         if rc != 0:
             raise RuntimeError(f"npm install failed with exit code {rc}.")
         _emit(log, "Node.js dependencies installed successfully.")
@@ -314,28 +360,34 @@ def install_dependencies(
         cmd = [base_python, "-m", "venv", str(venv_dir)]
         if Path(base_python).stem.lower() == "py":
             cmd = [base_python, "-3", "-m", "venv", str(venv_dir)]
-        rc = _run_streaming(cmd, cwd=project_dir, log=log)
+        rc, _ = _run_streaming(cmd, cwd=project_dir, log=log)
         if rc != 0 or not venv_python.exists():
             raise RuntimeError("Failed to create Python virtual environment.")
 
+    # Upgrade bundled venv pip so modern wheel tags (e.g. davey/PyNaCl) resolve cleanly
+    _emit(log, "Ensuring virtual environment pip is up to date...")
+    _run_streaming(
+        [str(venv_python), "-m", "pip", "install", "--upgrade", "pip", "--quiet"],
+        cwd=project_dir,
+        log=log,
+    )
+
     if plan.requirements_file and plan.requirements_file.name == "requirements.txt":
         _emit(log, f"Installing dependencies from {plan.requirements_file.name}...")
-        rc = _run_streaming(
-            [str(venv_python), "-m", "pip", "install", "-r", str(plan.requirements_file)],
+        _pip_install_with_binary_preference(
+            venv_python,
+            ["-r", str(plan.requirements_file)],
             cwd=project_dir,
             log=log,
         )
-        if rc != 0:
-            raise RuntimeError(f"pip install failed with exit code {rc}.")
     elif plan.packages:
         _emit(log, f"Installing {len(plan.packages)} detected package(s): {', '.join(plan.packages)}")
-        rc = _run_streaming(
-            [str(venv_python), "-m", "pip", "install", *plan.packages],
+        _pip_install_with_binary_preference(
+            venv_python,
+            plan.packages,
             cwd=project_dir,
             log=log,
         )
-        if rc != 0:
-            raise RuntimeError(f"pip install failed with exit code {rc}.")
         # Persist inferred requirements.txt if none existed
         generated_req = project_dir / "requirements.txt"
         if not generated_req.exists():

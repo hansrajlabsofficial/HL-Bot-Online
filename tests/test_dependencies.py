@@ -5,8 +5,13 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from hl_bot_online.dependencies import detect_dependencies, scan_python_imports
+from hl_bot_online.dependencies import (
+    _pip_install_with_binary_preference,
+    detect_dependencies,
+    scan_python_imports,
+)
 
 
 class DependencyTests(unittest.TestCase):
@@ -57,6 +62,22 @@ class DependencyTests(unittest.TestCase):
             plan = detect_dependencies(proj)
             self.assertEqual(plan.runtime, "node")
             self.assertEqual(plan.source, "package.json")
+
+    def test_pip_install_retries_with_only_binary_on_build_error(self) -> None:
+        calls = []
+
+        def fake_run(cmd, cwd, log=None):
+            calls.append(cmd)
+            if "--prefer-binary" in cmd:
+                return 1, "ERROR: Failed building wheel for davey\nerror: linker `link.exe` not found"
+            return 0, "Successfully installed davey-0.1.7"
+
+        with patch("hl_bot_online.dependencies._run_streaming", side_effect=fake_run):
+            _pip_install_with_binary_preference(Path("python.exe"), ["-r", "requirements.txt"], Path("."))
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--prefer-binary", calls[0])
+        self.assertIn("--only-binary=:all:", calls[1])
 
 
 if __name__ == "__main__":
