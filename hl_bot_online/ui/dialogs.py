@@ -765,11 +765,16 @@ class UninstallDialog(tk.Toplevel):
 class ReportProblemDialog(tk.Toplevel):
     """User-initiated dialog to report a problem to HL Bot Online Discord support."""
 
-    def __init__(self, parent: tk.Misc, log_excerpt: str = "") -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        log_excerpt: str = "",
+        default_github_url: str = "",
+    ) -> None:
         super().__init__(parent)
         self.title(f"Report a Problem — {APP_NAME}")
         self.configure(bg=COLORS["bg_root"])
-        self.geometry("500x430")
+        self.geometry("500x500")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -812,6 +817,24 @@ class ReportProblemDialog(tk.Toplevel):
         )
         user_entry.pack(fill="x", ipady=6, pady=(0, 10))
         user_entry.focus_set()
+
+        tk.Label(
+            frame,
+            text="Project GitHub URL (optional)",
+            bg=COLORS["bg_root"],
+            fg=COLORS["text_primary"],
+            font=FONTS["body_bold"],
+        ).pack(anchor="w", pady=(0, 4))
+        self.github_url_var = tk.StringVar(value=default_github_url)
+        tk.Entry(
+            frame,
+            textvariable=self.github_url_var,
+            bg=COLORS["bg_input"],
+            fg=COLORS["text_primary"],
+            insertbackground=COLORS["text_primary"],
+            relief="flat",
+            font=FONTS["body"],
+        ).pack(fill="x", ipady=6, pady=(0, 10))
 
         tk.Label(
             frame,
@@ -871,6 +894,7 @@ class ReportProblemDialog(tk.Toplevel):
         import threading
 
         username = self.username_var.get().strip()
+        github_url = self.github_url_var.get().strip()
         problem = self.problem_text.get("1.0", "end").strip()
         if not problem:
             messagebox.showwarning(APP_NAME, "Please describe the problem first.", parent=self)
@@ -882,7 +906,12 @@ class ReportProblemDialog(tk.Toplevel):
 
         def _worker() -> None:
             try:
-                send_problem_report(username=username, problem=problem, log_excerpt=logs)
+                send_problem_report(
+                    username=username,
+                    problem=problem,
+                    github_url=github_url,
+                    log_excerpt=logs,
+                )
 
                 def _ok() -> None:
                     if not self.winfo_exists():

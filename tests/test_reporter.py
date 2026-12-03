@@ -28,13 +28,19 @@ class ReporterTests(unittest.TestCase):
         payload = build_report_payload(
             username="hansraj#0001",
             problem="Music bot failed to connect to voice channel",
+            github_url="https://github.com/hansrajlabsofficial/sample-bot",
             log_excerpt="line 1\nline 2",
         )
         embed = payload["embeds"][0]
         names = {f["name"]: f["value"] for f in embed["fields"]}
         self.assertEqual(names["Client Username"], "hansraj#0001")
+        self.assertEqual(names["Project GitHub URL"], "https://github.com/hansrajlabsofficial/sample-bot")
         self.assertEqual(names["Client Problem"], "Music bot failed to connect to voice channel")
         self.assertIn("line 2", names["Recent App/Bot Log"])
+
+        payload_no_gh = build_report_payload(username="user2", problem="Minor UI issue")
+        names_no_gh = {f["name"]: f["value"] for f in payload_no_gh["embeds"][0]["fields"]}
+        self.assertNotIn("Project GitHub URL", names_no_gh)
 
     def test_send_problem_report_posts_json_to_configured_webhook(self) -> None:
         captured = {}

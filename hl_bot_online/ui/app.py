@@ -1594,9 +1594,13 @@ class HLBotOnlineApp:
 
     def open_report_dialog(self) -> None:
         excerpt = ""
+        default_gh = ""
         if self.active_bot_id and self.active_bot_id in self.logs_by_bot:
             excerpt = "\n".join(self.logs_by_bot[self.active_bot_id][-20:])
-        ReportProblemDialog(self.root, log_excerpt=excerpt)
+        bot = self._get_active_bot()
+        if bot and bot.source_type == "github":
+            default_gh = bot.source_location
+        ReportProblemDialog(self.root, log_excerpt=excerpt, default_github_url=default_gh)
 
     def open_uninstall_dialog(self) -> None:
         self.show_window()
