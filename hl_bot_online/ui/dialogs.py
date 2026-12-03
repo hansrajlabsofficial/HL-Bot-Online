@@ -509,7 +509,7 @@ class AppSettingsDialog(tk.Toplevel):
         super().__init__(parent)
         self.title(f"Settings — {APP_NAME}")
         self.configure(bg=COLORS["bg_root"])
-        self.geometry("480x430")
+        self.geometry("490x465")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -524,6 +524,7 @@ class AppSettingsDialog(tk.Toplevel):
         self.updates_var = tk.BooleanVar(value=settings.check_updates_on_startup)
         self.autostart_bots_var = tk.BooleanVar(value=settings.auto_start_bots)
         self.animations_var = tk.BooleanVar(value=settings.enable_animations)
+        self.streamer_mode_var = tk.BooleanVar(value=settings.streamer_mode)
 
         self._build_ui()
         self.update_idletasks()
@@ -548,6 +549,7 @@ class AppSettingsDialog(tk.Toplevel):
             (self.updates_var, "Automatically check GitHub Releases for updates on launch"),
             (self.autostart_bots_var, "Auto-start bots marked with 'Auto-start' on launch"),
             (self.animations_var, "Enable smooth UI & background animations"),
+            (self.streamer_mode_var, "Streamer Mode (hide app from live streams & mask secrets)"),
         ]
         for var, label in checks:
             cb = tk.Checkbutton(
@@ -597,6 +599,7 @@ class AppSettingsDialog(tk.Toplevel):
         self.settings.check_updates_on_startup = self.updates_var.get()
         self.settings.auto_start_bots = self.autostart_bots_var.get()
         self.settings.enable_animations = self.animations_var.get()
+        self.settings.streamer_mode = self.streamer_mode_var.get()
         self.on_save(self.settings)
         self.destroy()
 

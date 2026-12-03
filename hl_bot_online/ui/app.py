@@ -39,6 +39,11 @@ from hl_bot_online.settings_detector import (
     detect_entrypoints,
 )
 from hl_bot_online.shell_runner import BotShellRunner
+from hl_bot_online.streamer_mode import (
+    apply_streamer_mode_to_app_windows,
+    mask_local_path,
+    redact_sensitive_text,
+)
 from hl_bot_online.tray import TrayIconController, ensure_app_icon_file, ensure_app_png_file
 from hl_bot_online.ui.dialogs import (
     AppSettingsDialog,
@@ -72,13 +77,17 @@ class EnvRowWidget:
         key: str,
         value: str,
         on_remove,
+        streamer_mode: bool = False,
     ) -> None:
         self.frame = tk.Frame(parent, bg=COLORS["bg_card"])
         self.frame.pack(fill="x", pady=3)
 
+        self.streamer_mode = streamer_mode
         self.key_var = tk.StringVar(value=key)
         self.val_var = tk.StringVar(value=value)
-        is_secret = any(word in key.upper() for word in ("TOKEN", "SECRET", "KEY", "PASSWORD"))
+        is_secret = streamer_mode or any(
+            word in key.upper() for word in ("TOKEN", "SECRET", "KEY", "PASSWORD", "WEBHOOK")
+        )
         self.masked = tk.BooleanVar(value=is_secret)
 
         self.key_entry = tk.Entry(
@@ -105,13 +114,16 @@ class EnvRowWidget:
         )
         self.val_entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
 
+        btn_label = "***" if streamer_mode else ("Show" if is_secret else "Hide")
         self.toggle_btn = make_button(
             self.frame,
-            "Show" if is_secret else "Hide",
+            btn_label,
             self._toggle_mask,
             kind="secondary",
         )
         self.toggle_btn.configure(padx=8, pady=3)
+        if streamer_mode:
+            self.toggle_btn.configure(state="disabled")
         self.toggle_btn.pack(side="left", padx=(0, 4))
 
         rm_btn = make_button(self.frame, "✕", lambda: on_remove(self), kind="secondary")
@@ -119,6 +131,10 @@ class EnvRowWidget:
         rm_btn.pack(side="left")
 
     def _toggle_mask(self) -> None:
+        if self.streamer_mode:
+            self.masked.set(True)
+            self.val_entry.configure(show="*")
+            return
         if self.masked.get():
             self.masked.set(False)
             self.val_entry.configure(show="")
@@ -206,6 +222,8 @@ class HLBotOnlineApp:
         self._build_layout()
         self._refresh_sidebar()
         self._render_main_view()
+        if self.settings.streamer_mode:
+            apply_streamer_mode_to_app_windows(self.root, True)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
         self.tray.start()
@@ -294,7 +312,18 @@ class HLBotOnlineApp:
 
         sidebar_footer = tk.Frame(self.sidebar, bg=COLORS["bg_card"], padx=10, pady=10)
         sidebar_footer.pack(fill="x", side="bottom", padx=12, pady=(0, 12))
-        make_button(sidebar_footer, "Select Background", self.open_background_dialog, kind="secondary").pack(fill="x", pady=3)
+
+        mode_row = tk.Frame(sidebar_footer, bg=COLORS["bg_card"])
+        mode_row.pack(fill="x", pady=3)
+        make_button(mode_row, "Background", self.open_background_dialog, kind="secondary").pack(side="left", fill="x", expand=True, padx=(0, 3))
+        self.streamer_btn = make_button(
+            mode_row,
+            "Streamer: ON" if self.settings.streamer_mode else "Streamer: OFF",
+            self.toggle_streamer_mode,
+            kind="primary" if self.settings.streamer_mode else "secondary",
+        )
+        self.streamer_btn.pack(side="left", fill="x", expand=True, padx=(3, 0))
+
         make_button(sidebar_footer, "App Settings", self.open_settings_dialog, kind="secondary").pack(fill="x", pady=3)
 
         util_row = tk.Frame(sidebar_footer, bg=COLORS["bg_card"])
@@ -823,7 +852,13 @@ class HLBotOnlineApp:
         make_button(save_row, "Save Configuration", lambda: self._save_bot_config(bot.id), kind="primary").pack(side="right")
 
     def _append_env_row(self, key: str = "", value: str = "") -> None:
-        row = EnvRowWidget(self.env_rows_container, key, value, self._remove_env_row)
+        row = EnvRowWidget(
+            self.env_rows_container,
+            key,
+            value,
+            self._remove_env_row,
+            streamer_mode=self.settings.streamer_mode,
+        )
         self.env_rows.append(row)
 
     def _add_blank_env_row(self) -> None:
@@ -865,12 +900,13 @@ class HLBotOnlineApp:
 
     def _build_info_tab(self, parent: tk.Frame, bot: BotProfile) -> None:
         plan = detect_dependencies(Path(bot.workspace_dir))
+        sm = self.settings.streamer_mode
         info_lines = [
             ("Bot ID", bot.id),
             ("Source Type", bot.source_type.upper()),
-            ("Source", bot.source_location),
-            ("Workspace", bot.workspace_dir),
-            ("Virtual Env", bot.venv_dir),
+            ("Source", mask_local_path(bot.source_location, sm)),
+            ("Workspace", mask_local_path(bot.workspace_dir, sm)),
+            ("Virtual Env", mask_local_path(bot.venv_dir, sm)),
             ("Runtime", plan.runtime),
             ("Dependency Source", plan.source),
             ("Packages", ", ".join(plan.packages) if plan.packages else "None detected"),
@@ -889,6 +925,7 @@ class HLBotOnlineApp:
             on_import_local_folder=self._start_local_folder_import,
             on_import_local_files=self._start_local_files_import,
         )
+        apply_streamer_mode_to_app_windows(self.root, self.settings.streamer_mode)
 
     def _start_github_import(self, url: str, custom_name: str) -> None:
         try:
@@ -1154,16 +1191,27 @@ class HLBotOnlineApp:
         if self.active_bot_id == bot_id and hasattr(self, "console_text") and self.console_text.winfo_exists():
             self._insert_formatted_line(line)
 
+    def _active_secret_values(self) -> List[str]:
+        bot = self._get_active_bot()
+        if not bot:
+            return []
+        return [v for v in bot.env_vars.values() if v and len(v.strip()) >= 4]
+
     def _insert_formatted_line(self, line: str) -> None:
+        display_line = redact_sensitive_text(
+            line,
+            self.settings.streamer_mode,
+            extra_secrets=self._active_secret_values(),
+        )
         tag = "normal"
-        lower = line.lower()
-        if line.startswith("[HL Bot Online]"):
+        lower = display_line.lower()
+        if display_line.startswith("[HL Bot Online]"):
             tag = "system"
         if "error" in lower or "traceback" in lower or "exception" in lower or "failed" in lower:
             tag = "error"
 
         self.console_text.configure(state="normal")
-        self.console_text.insert("end", line + "\n", tag)
+        self.console_text.insert("end", display_line + "\n", tag)
         self.console_text.see("end")
         self.console_text.configure(state="disabled")
 
@@ -1392,14 +1440,19 @@ class HLBotOnlineApp:
             self._insert_shell_line(line)
 
     def _insert_shell_line(self, line: str) -> None:
+        display_line = redact_sensitive_text(
+            line,
+            self.settings.streamer_mode,
+            extra_secrets=self._active_secret_values(),
+        )
         tag = "normal"
-        lower = line.lower()
-        if line.startswith("$ ") or line.startswith("[Shell]"):
+        lower = display_line.lower()
+        if display_line.startswith("$ ") or display_line.startswith("[Shell]"):
             tag = "prompt"
         elif "error" in lower or "not recognized" in lower or "failed" in lower:
             tag = "error"
         self.shell_text.configure(state="normal")
-        self.shell_text.insert("end", line + "\n", tag)
+        self.shell_text.insert("end", display_line + "\n", tag)
         self.shell_text.see("end")
         self.shell_text.configure(state="disabled")
 
@@ -1536,6 +1589,7 @@ class HLBotOnlineApp:
             animations_enabled=self.settings.enable_animations,
             on_apply=self._apply_background_settings,
         )
+        apply_streamer_mode_to_app_windows(self.root, self.settings.streamer_mode)
 
     def _apply_background_settings(self, theme_name: str, custom_image: str, animations_enabled: bool) -> None:
         resolved = set_theme(theme_name, animations_enabled)
@@ -1553,8 +1607,25 @@ class HLBotOnlineApp:
         self._build_layout()
         self._refresh_sidebar()
         self._render_main_view()
+        if self.settings.streamer_mode:
+            apply_streamer_mode_to_app_windows(self.root, True)
 
-    # -------------------------------------------------------- Settings / Updates / Uninstall
+    # -------------------------------------------------------- Streamer Mode / Settings / Updates / Uninstall
+    def toggle_streamer_mode(self) -> None:
+        self.settings.streamer_mode = not self.settings.streamer_mode
+        self.store.save_settings(self.settings)
+        self._apply_streamer_mode()
+
+    def _apply_streamer_mode(self) -> None:
+        enabled = self.settings.streamer_mode
+        apply_streamer_mode_to_app_windows(self.root, enabled)
+        if hasattr(self, "streamer_btn") and self.streamer_btn.winfo_exists():
+            self.streamer_btn.configure(
+                text="Streamer: ON" if enabled else "Streamer: OFF",
+                bg=COLORS["accent"] if enabled else COLORS["bg_input"],
+            )
+        self._render_main_view()
+
     def open_settings_dialog(self) -> None:
         AppSettingsDialog(
             self.root,
@@ -1562,12 +1633,18 @@ class HLBotOnlineApp:
             on_save=self._on_settings_saved,
             on_uninstall_requested=self.open_uninstall_dialog,
         )
+        apply_streamer_mode_to_app_windows(self.root, self.settings.streamer_mode)
 
     def _on_settings_saved(self, new_settings: AppSettings) -> None:
+        prev_streamer = self.settings.streamer_mode
         self.settings = new_settings
         set_theme(new_settings.background_theme, new_settings.enable_animations)
         self.store.save_settings(new_settings)
         self._render_background_canvas()
+        if new_settings.streamer_mode != prev_streamer:
+            self._apply_streamer_mode()
+        else:
+            apply_streamer_mode_to_app_windows(self.root, new_settings.streamer_mode)
 
     def check_updates(self, silent: bool = False) -> None:
         def _worker():
@@ -1596,15 +1673,22 @@ class HLBotOnlineApp:
         excerpt = ""
         default_gh = ""
         if self.active_bot_id and self.active_bot_id in self.logs_by_bot:
-            excerpt = "\n".join(self.logs_by_bot[self.active_bot_id][-20:])
+            raw_lines = self.logs_by_bot[self.active_bot_id][-20:]
+            excerpt = redact_sensitive_text(
+                "\n".join(raw_lines),
+                self.settings.streamer_mode,
+                extra_secrets=self._active_secret_values(),
+            )
         bot = self._get_active_bot()
         if bot and bot.source_type == "github":
             default_gh = bot.source_location
         ReportProblemDialog(self.root, log_excerpt=excerpt, default_github_url=default_gh)
+        apply_streamer_mode_to_app_windows(self.root, self.settings.streamer_mode)
 
     def open_uninstall_dialog(self) -> None:
         self.show_window()
         UninstallDialog(self.root, on_confirm=self._execute_uninstall)
+        apply_streamer_mode_to_app_windows(self.root, self.settings.streamer_mode)
 
     def _execute_uninstall(self, remove_app_files: bool) -> None:
         self._exiting = True

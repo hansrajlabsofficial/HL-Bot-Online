@@ -72,6 +72,7 @@ class AppSettings:
     custom_background_path: str = ""
     enable_animations: bool = True
     first_launch_discord_opened: bool = False
+    streamer_mode: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
